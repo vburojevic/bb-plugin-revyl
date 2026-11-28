@@ -230,7 +230,7 @@ function useNow(everyMs: number) {
 /** The agent's latest screenshot of this device, or a given one. */
 function useStill(threadId: string, sessionId: string, n: number | null, version: number | null, enabled: boolean) {
   const rpc = useRevylRpc();
-  const [still, setStill] = useState<{ n: number; takenAt: number; dataUrl: string } | null>(null);
+  const [still, setStill] = useState<{ n: number; takenAt: number; url: string } | null>(null);
   useEffect(() => {
     if (!enabled) return;
     let cancelled = false;
@@ -411,7 +411,7 @@ function DeviceView({ threadId, session, agentBusy }: { threadId: string; sessio
           info.lastActivityAt !== null && now - info.lastActivityAt > 60_000 ? ` · idle ${formatMinutes(now - info.lastActivityAt)}` : ""
         }`
       : null;
-  const picture = ended ? (lastFrame.current ?? still?.dataUrl ?? null) : live ? null : (still?.dataUrl ?? null);
+  const picture = ended ? (lastFrame.current ?? still?.url ?? null) : live ? null : (still?.url ?? null);
 
   // While connecting, the chip on the screen says so; this line is for a live or failed view.
   const status = ended

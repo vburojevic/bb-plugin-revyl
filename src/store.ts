@@ -31,14 +31,42 @@ export const scopeOf = (threadId: string | null) => threadId ?? PAGE_SCOPE;
 export class Store {
   /** Serializes writes per key so concurrent pollers never lose an update. */
   private readonly locks = new Map<string, Promise<unknown>>();
+  /** In-memory mirrors of active-scopes and live-session-scopes for synchronous event gating. */
+  private activeScopeSet: Set<string> | null = null;
+  private liveSessionScopeSet: Set<string> | null = null;
 
   constructor(private readonly kv: Kv) {}
 
   private async withLock<T>(key: string, work: () => Promise<T>): Promise<T> {
     const previous = this.locks.get(key) ?? Promise.resolve();
     const next = previous.then(work, work);
-    this.locks.set(key, next.catch(() => undefined));
+    const settled = next.catch(() => undefined);
+    this.locks.set(key, settled);
+    void settled.then(() => {
+      if (this.locks.get(key) === settled) this.locks.delete(key);
+    });
     return next;
+  }
+
+  /** Hydrate synchronous active/live scope caches from KV once at startup. */
+  async prime(): Promise<void> {
+    await Promise.all([this.activeScopes(), this.liveSessionScopes()]);
+  }
+
+  hasActiveRun(scope: string): boolean {
+    return this.activeScopeSet?.has(scope) ?? false;
+  }
+
+  hasLiveSession(scope: string): boolean {
+    return this.liveSessionScopeSet?.has(scope) ?? false;
+  }
+
+  hasActiveWork(scope: string): boolean {
+    return this.hasActiveRun(scope) || this.hasLiveSession(scope);
+  }
+
+  hasAnyActiveWork(): boolean {
+    return (this.activeScopeSet?.size ?? 0) > 0 || (this.liveSessionScopeSet?.size ?? 0) > 0;
   }
 
   async runs(scope: string): Promise<Run[]> {
@@ -50,7 +78,9 @@ export class Store {
   }
 
   async activeScopes(): Promise<string[]> {
-    return (await this.kv.get<string[]>(ACTIVE_KEY)) ?? [];
+    const scopes = (await this.kv.get<string[]>(ACTIVE_KEY)) ?? [];
+    this.activeScopeSet = new Set(scopes);
+    return scopes;
   }
 
   /** Apply `change` to a scope's runs; returns the new list. */
@@ -78,7 +108,9 @@ export class Store {
 
   /** Scopes that have a device session not yet seen to end. */
   async liveSessionScopes(): Promise<string[]> {
-    return (await this.kv.get<string[]>(LIVE_SESSIONS_KEY)) ?? [];
+    const scopes = (await this.kv.get<string[]>(LIVE_SESSIONS_KEY)) ?? [];
+    this.liveSessionScopeSet = new Set(scopes);
+    return scopes;
   }
 
   async findRun(taskId: string, scopes: readonly string[]): Promise<{ scope: string; run: Run } | null> {
@@ -111,12 +143,20 @@ export class Store {
   }
 
   private async markIn(key: string, scope: string, present: boolean): Promise<void> {
+    const cached = key === ACTIVE_KEY ? this.activeScopeSet : key === LIVE_SESSIONS_KEY ? this.liveSessionScopeSet : null;
+    if (cached !== null && cached.has(scope) === present) return;
     await this.withLock(key, async () => {
       const scopes = new Set((await this.kv.get<string[]>(key)) ?? []);
-      if (present === scopes.has(scope)) return;
+      if (present === scopes.has(scope)) {
+        if (key === ACTIVE_KEY) this.activeScopeSet = scopes;
+        else if (key === LIVE_SESSIONS_KEY) this.liveSessionScopeSet = scopes;
+        return;
+      }
       if (present) scopes.add(scope);
       else scopes.delete(scope);
       await this.kv.set(key, [...scopes]);
+      if (key === ACTIVE_KEY) this.activeScopeSet = scopes;
+      else if (key === LIVE_SESSIONS_KEY) this.liveSessionScopeSet = scopes;
     });
   }
 }

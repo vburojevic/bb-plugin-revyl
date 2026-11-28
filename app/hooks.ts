@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 
 import type { RpcContract } from "../src/contract";
-import { REALTIME_RUNS, REALTIME_THREAD_STATE } from "../src/shared";
+import { REALTIME_RUNS, REALTIME_THREAD_STATE, shouldRefetchRun } from "../src/shared";
 import type { CliStatus, Run, Session } from "../src/model";
 import { errorMessage } from "./format";
 
@@ -85,14 +85,21 @@ export function useCliStatus() {
 export function useRun(taskId: string, kind: Run["kind"] | null, threadId: string | null) {
   const rpc = useRevylRpc();
   const state = useLoaded(() => rpc.call("run_get", { taskId, kind, threadId }), [rpc, taskId, kind, threadId]);
-  useRealtime(REALTIME_RUNS, () => state.refetch());
+  const { refetch } = state;
+  const runThreadIdRef = useRef<string | null>(null);
+  runThreadIdRef.current = state.data?.threadId ?? null;
+  useRealtime(REALTIME_RUNS, (payload: unknown) => {
+    if (shouldRefetchRun(payload, { taskId, threadId, runThreadId: runThreadIdRef.current })) {
+      refetch();
+    }
+  });
   // A run no thread tracks is polled by the server; ask again while it moves.
   const active = state.data !== null && ["starting", "queued", "running"].includes(state.data.status);
   useEffect(() => {
     if (!active) return;
-    const timer = setInterval(() => state.refetch(), 5_000);
+    const timer = setInterval(() => refetch(), 5_000);
     return () => clearInterval(timer);
-  }, [active, state]);
+  }, [active, refetch]);
   return state;
 }
 

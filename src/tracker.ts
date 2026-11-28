@@ -33,13 +33,13 @@ export interface ThreadEventRow {
 
 export interface TrackerHost {
   /** Item events after `afterSeq`, oldest first, at most EVENT_PAGE. */
-  listEvents(threadId: string, afterSeq: number): Promise<ThreadEventRow[]>;
+  listEvents(threadId: string, afterSeq: number, signal?: AbortSignal): Promise<ThreadEventRow[]>;
   /** The newest item events, newest first, at most EVENT_PAGE. */
-  listLatestEvents(threadId: string): Promise<ThreadEventRow[]>;
+  listLatestEvents(threadId: string, signal?: AbortSignal): Promise<ThreadEventRow[]>;
   /** The thread's checkout when it is on this machine, else null. */
   threadCwd(threadId: string): Promise<string | null>;
-  /** Tell open clients a scope's runs or sessions changed. */
-  publish(scope: string): void;
+  /** Tell open clients a scope's runs or sessions changed. `taskIds` scopes single-run directives. */
+  publish(scope: string, taskIds?: readonly string[]): void;
   /** Test names by test id, for workflow children. */
   testNames(): Promise<ReadonlyMap<string, string>>;
   /** A test's or workflow's name by id, or an app's name for a build. */
@@ -98,10 +98,27 @@ export function newRun(fields: Partial<Run> & Pick<Run, "kind" | "threadId" | "s
   };
 }
 
+/** Max remembered cancelled/deleted thread ids so trailing events drop cleanly without unbounded growth. */
+const MAX_CANCELLED_THREADS = 2_000;
+
+/** Recognizes bb's 404 Thread not found errors across SDK/HTTP error shapes. */
+export function isThreadNotFoundError(error: unknown): boolean {
+  if (error === null || typeof error !== "object") {
+    return typeof error === "string" && /\b404\b|thread not found/i.test(error);
+  }
+  const record = error as { status?: unknown; statusCode?: unknown; code?: unknown; message?: unknown; cause?: unknown };
+  if (record.status === 404 || record.statusCode === 404 || record.code === "not_found") return true;
+  if (typeof record.message === "string" && /\b404\b|thread not found/i.test(record.message)) return true;
+  return record.cause !== undefined && record.cause !== error ? isThreadNotFoundError(record.cause) : false;
+}
+
 export class Tracker {
   private readonly ingesting = new Map<string, Promise<void>>();
+  private readonly controllers = new Map<string, AbortController>();
   private readonly sessionChecked = new Map<string, number>();
-  private readonly pendingIngest = new Set<string>();
+  private readonly pendingIngest = new Map<string, number>();
+  private readonly cancelled = new Set<string>();
+  private disposed = false;
 
   constructor(
     private readonly store: Store,
@@ -109,51 +126,139 @@ export class Tracker {
     private readonly host: TrackerHost,
   ) {}
 
+  private markCancelled(threadId: string): void {
+    this.cancelled.delete(threadId);
+    this.cancelled.add(threadId);
+    while (this.cancelled.size > MAX_CANCELLED_THREADS) {
+      const oldest = this.cancelled.values().next().value;
+      if (oldest === undefined) break;
+      this.cancelled.delete(oldest);
+    }
+  }
+
+  private isCancelled(threadId: string, signal?: AbortSignal): boolean {
+    return this.disposed || this.cancelled.has(threadId) || signal?.aborted === true;
+  }
+
+  private safeLog(level: "info" | "warn", message: string, detail?: Record<string, unknown>): void {
+    if (this.disposed) return;
+    try {
+      this.host.log(level, message, detail);
+    } catch {
+      // Never let a disposed logger escape from a detached continuation.
+    }
+  }
+
+  /** Abort in-flight and queued ingests for a deleted thread. */
+  cancel(threadId: string): void {
+    this.pendingIngest.delete(threadId);
+    this.markCancelled(threadId);
+    const controller = this.controllers.get(threadId);
+    if (controller !== undefined) {
+      controller.abort();
+      this.controllers.delete(threadId);
+    }
+  }
+
+  /** Abort all in-flight and queued ingests when the plugin disposes. */
+  dispose(): void {
+    this.disposed = true;
+    this.pendingIngest.clear();
+    for (const controller of this.controllers.values()) controller.abort();
+    this.controllers.clear();
+  }
+
   /** bb says this thread's events advanced. Coalesces overlapping calls. */
   ingest(threadId: string, latestSeq: number): Promise<void> {
+    if (this.disposed || this.cancelled.has(threadId)) return Promise.resolve();
     const running = this.ingesting.get(threadId);
     if (running !== undefined) {
-      this.pendingIngest.add(threadId);
+      this.pendingIngest.set(threadId, Math.max(this.pendingIngest.get(threadId) ?? 0, latestSeq));
       return running;
     }
-    const work = this.ingestNow(threadId, latestSeq).finally(() => {
-      this.ingesting.delete(threadId);
+    const controller = new AbortController();
+    this.controllers.set(threadId, controller);
+    const work = this.ingestNow(threadId, latestSeq, controller.signal).finally(() => {
+      if (this.ingesting.get(threadId) === work) this.ingesting.delete(threadId);
+      if (this.controllers.get(threadId) === controller) this.controllers.delete(threadId);
       // A follow-up read runs detached: its failure (a bb request timing out)
       // must not escape as an uncaught error.
-      if (this.pendingIngest.delete(threadId)) {
-        this.ingest(threadId, latestSeq).catch((error: unknown) =>
-          this.host.log("warn", "ingest", { error: error instanceof Error ? error.message : String(error) }),
-        );
+      const nextSeq = this.pendingIngest.get(threadId);
+      this.pendingIngest.delete(threadId);
+      if (nextSeq !== undefined && !this.disposed && !this.cancelled.has(threadId)) {
+        this.ingest(threadId, nextSeq).catch((error: unknown) => {
+          if (!this.disposed && !this.cancelled.has(threadId) && !isThreadNotFoundError(error)) {
+            this.safeLog("warn", "ingest", { error: error instanceof Error ? error.message : String(error) });
+          }
+        });
       }
     });
     this.ingesting.set(threadId, work);
     return work;
   }
 
-  private async ingestNow(threadId: string, latestSeq: number): Promise<void> {
-    let cursor = await this.store.cursor(threadId);
+  private async ingestNow(threadId: string, latestSeq: number, signal: AbortSignal): Promise<void> {
+    if (this.isCancelled(threadId, signal)) return;
+    let cursor: number | null;
+    try {
+      cursor = await this.store.cursor(threadId);
+    } catch (error) {
+      if (this.isCancelled(threadId, signal)) return;
+      throw error;
+    }
+    if (this.isCancelled(threadId, signal)) return;
     if (cursor === null) {
-      const recent = (await this.host.listLatestEvents(threadId))
+      let latestRows: ThreadEventRow[];
+      try {
+        latestRows = await this.host.listLatestEvents(threadId, signal);
+      } catch (error) {
+        if (this.isCancelled(threadId, signal)) return;
+        if (isThreadNotFoundError(error)) {
+          this.cancel(threadId);
+          return;
+        }
+        throw error;
+      }
+      if (this.isCancelled(threadId, signal)) return;
+      const recent = latestRows
         .filter((row) => this.host.now() - row.createdAt <= FIRST_SIGHT_WINDOW_MS)
         .sort((a, b) => a.seq - b.seq);
-      for (const row of recent) await this.handleEvent(threadId, row);
+      for (const row of recent) {
+        if (this.isCancelled(threadId, signal)) return;
+        await this.handleEvent(threadId, row, signal);
+      }
+      if (this.isCancelled(threadId, signal)) return;
       cursor = Math.max(latestSeq, ...recent.map((row) => row.seq));
       await this.store.setCursor(threadId, cursor);
       // Events newer than latestSeq that arrived meanwhile are read below.
     }
     for (let page = 0; page < 20; page++) {
-      const rows = await this.host.listEvents(threadId, cursor);
+      if (this.isCancelled(threadId, signal)) return;
+      let rows: ThreadEventRow[];
+      try {
+        rows = await this.host.listEvents(threadId, cursor, signal);
+      } catch (error) {
+        if (this.isCancelled(threadId, signal)) return;
+        if (isThreadNotFoundError(error)) {
+          this.cancel(threadId);
+          return;
+        }
+        throw error;
+      }
+      if (this.isCancelled(threadId, signal)) return;
       if (rows.length === 0) break;
       for (const row of rows) {
-        await this.handleEvent(threadId, row);
+        if (this.isCancelled(threadId, signal)) return;
+        await this.handleEvent(threadId, row, signal);
         cursor = Math.max(cursor, row.seq);
       }
+      if (this.isCancelled(threadId, signal)) return;
       await this.store.setCursor(threadId, cursor);
       if (rows.length < EVENT_PAGE) break;
     }
   }
 
-  private async handleEvent(threadId: string, row: ThreadEventRow): Promise<void> {
+  private async handleEvent(threadId: string, row: ThreadEventRow, signal: AbortSignal): Promise<void> {
     const item = obj(obj(row.data).item);
     const itemType = str(item.type);
     if (itemType === null) return;
@@ -164,6 +269,7 @@ export class Tracker {
         const detection = detectCommand(command);
         if (detection.runs.length === 0) return;
         const cwd = await this.host.threadCwd(threadId);
+        if (this.isCancelled(threadId, signal)) return;
         await this.addPending(
           threadId,
           detection.runs.map((run) => ({
@@ -179,6 +285,7 @@ export class Tracker {
       const mcp = detectMcpRun(item);
       if (mcp !== null) {
         const cwd = await this.host.threadCwd(threadId);
+        if (this.isCancelled(threadId, signal)) return;
         await this.addPending(threadId, [{ kind: mcp.kind, name: mcp.name, cwd: mcp.chdir ?? cwd, itemId: str(item.id) }], row.createdAt);
       }
       return;
@@ -189,8 +296,10 @@ export class Tracker {
           ? `${str(item.command) ?? ""}\n${str(item.aggregatedOutput) ?? ""}`
           : JSON.stringify(item);
       const taskIds = detectTaskIds(text);
-      if (taskIds.length > 0) await this.bindTaskIds(threadId, str(item.id), taskIds, row.createdAt);
-      if (/\bdevice\b/.test(text)) {
+      if (taskIds.length > 0 && !this.isCancelled(threadId, signal)) {
+        await this.bindTaskIds(threadId, str(item.id), taskIds, row.createdAt);
+      }
+      if (/\bdevice\b/.test(text) && !this.isCancelled(threadId, signal)) {
         const sessionIds = detectSessionIds(text);
         if (sessionIds.length > 0) await this.addSessions(threadId, sessionIds, row.createdAt, text);
       }
@@ -229,7 +338,7 @@ export class Tracker {
         ),
       ...runs,
     ]);
-    this.host.publish(threadId);
+    this.host.publish(threadId, []);
   }
 
   private async bindTaskIds(
@@ -257,7 +366,10 @@ export class Tracker {
       }
       return next;
     });
-    this.host.publish(threadId);
+    this.host.publish(
+      threadId,
+      taskIds.map((item) => item.taskId),
+    );
   }
 
   private async addSessions(threadId: string, sessionIds: string[], at: number, text: string): Promise<void> {
@@ -283,7 +395,7 @@ export class Tracker {
         ),
       ...sessions,
     ]);
-    this.host.publish(threadId);
+    this.host.publish(threadId, []);
   }
 
   /**
@@ -309,7 +421,7 @@ export class Tracker {
       }
       return [newRun({ kind, taskId, targetId, name, threadId, startedAt: now, origin: "agent" }), ...runs];
     });
-    this.host.publish(threadId);
+    this.host.publish(threadId, [taskId]);
   }
 
   /** A cloud build the proxy saw a thread start. */
@@ -321,7 +433,7 @@ export class Tracker {
         ? runs
         : [{ ...newRun({ kind: "build", taskId: jobId, targetId: appId, name: appName, threadId, startedAt: now, origin: "agent" }), profile }, ...runs],
     );
-    this.host.publish(threadId);
+    this.host.publish(threadId, [jobId]);
   }
 
   /** A device the proxy saw a thread start; it carries the id device actions use. */
@@ -349,13 +461,13 @@ export class Tracker {
         ...sessions,
       ];
     });
-    this.host.publish(threadId);
+    this.host.publish(threadId, []);
   }
 
   /** Record a run bb itself started (from a card, the page or a directive). */
   async addStarted(scope: string, run: Run): Promise<void> {
     await this.store.updateRuns(scope, (runs) => [run, ...runs.filter((other) => other.key !== run.key)]);
-    this.host.publish(scope);
+    this.host.publish(scope, run.taskId === null ? [] : [run.taskId]);
   }
 
   /** Follow a task id a `::revyl` directive names, when no thread tracks it. */
@@ -396,10 +508,11 @@ export class Tracker {
    * ended session with an error naming its terminal state.
    */
   async checkSessions(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted || this.disposed) return;
     const now = this.host.now();
     for (const scope of await this.store.liveSessionScopes()) {
       for (const session of await this.store.sessions(scope)) {
-        if (signal?.aborted) return;
+        if (signal?.aborted || this.disposed) return;
         if (session.stoppedAt !== null) continue;
         if (now - (this.sessionChecked.get(session.sessionId) ?? 0) < SESSION_CHECK_MS) continue;
         this.sessionChecked.set(session.sessionId, now);
@@ -411,21 +524,23 @@ export class Tracker {
           ended = error instanceof RevylCliError && error.kind === "failed" && /terminal state|not found|no session/i.test(error.message);
           if (ended && /terminal state:\s*timeout/i.test((error as Error).message)) endedBy = "timeout";
         }
-        if (!ended) continue;
+        if (!ended || signal?.aborted || this.disposed) continue;
+        this.sessionChecked.delete(session.sessionId);
         await this.store.updateSessions(scope, (sessions) =>
           sessions.map((other) => (other.sessionId === session.sessionId && other.stoppedAt === null ? { ...other, stoppedAt: now, endedBy } : other)),
         );
-        this.host.publish(scope);
+        this.host.publish(scope, []);
       }
     }
   }
 
   /** One pass over every active run in every scope. */
   async tick(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted || this.disposed) return;
     await this.checkSessions(signal);
     const scopes = await this.store.activeScopes();
     for (const scope of scopes) {
-      if (signal?.aborted) return;
+      if (signal?.aborted || this.disposed) return;
       const runs = await this.store.runs(scope);
       const active = runs.filter((run) => isActive(run.status));
       if (active.length === 0) {
@@ -434,7 +549,7 @@ export class Tracker {
       }
       const updates = new Map<string, Run>();
       for (const run of active) {
-        if (signal?.aborted) return;
+        if (signal?.aborted || this.disposed) return;
         let next = run.taskId === null ? await this.bind(run, runs, updates) : await this.poll(run);
         // A test that just failed: ask Revyl once which step it stopped at, and why.
         if (next.kind === "test" && next.status === "failed" && next.failure == null && next.taskId !== null) {
@@ -442,14 +557,15 @@ export class Tracker {
         }
         if (!sameRun(run, next)) updates.set(run.key, next);
       }
-      if (updates.size > 0) {
+      if (updates.size > 0 && !signal?.aborted && !this.disposed) {
         await this.store.updateRuns(scope, (current) =>
           current.map((run) => {
             const update = updates.get(run.key);
             return update === undefined ? run : { ...update, key: update.taskId ?? update.key };
           }),
         );
-        this.host.publish(scope);
+        const taskIds = [...updates.values()].map((run) => run.taskId).filter((id): id is string => id !== null);
+        this.host.publish(scope, taskIds);
       }
     }
   }
