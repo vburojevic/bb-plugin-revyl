@@ -40,6 +40,11 @@ export const MODE_MIGRATIONS = [
      pinned INTEGER NOT NULL DEFAULT 0,
      PRIMARY KEY (session_id, n)
    )`,
+  // Append-only migrations: move still bytes to disk files and index by thread.
+  `CREATE INDEX idx_device_stills_thread ON device_stills (thread_id)`,
+  `ALTER TABLE device_stills ADD COLUMN file_name TEXT`,
+  `ALTER TABLE device_stills ADD COLUMN mime TEXT NOT NULL DEFAULT 'image/png'`,
+  `ALTER TABLE device_stills ADD COLUMN bytes INTEGER NOT NULL DEFAULT 0`,
 ];
 
 /** A new-thread toggle left longer than this no longer applies. */
@@ -79,6 +84,11 @@ export function createModeStore(db: Database.Database, now: () => number = Date.
       return row?.on_revyl === 1;
     },
 
+    /** Whether any thread currently has Test on Revyl enabled. */
+    hasAnyOn(): boolean {
+      return db.prepare(`SELECT 1 FROM thread_modes WHERE on_revyl = 1 LIMIT 1`).get() !== undefined;
+    },
+
     /** Whether the thread was ever switched either way. */
     known(threadId: string): boolean {
       return db.prepare(`SELECT 1 FROM thread_modes WHERE thread_id = ?`).get(threadId) !== undefined;
@@ -103,6 +113,11 @@ export function createModeStore(db: Database.Database, now: () => number = Date.
 
     owns(threadId: string, id: string): boolean {
       return db.prepare(`SELECT 1 FROM owned_ids WHERE thread_id = ? AND id = ?`).get(threadId, id.toLowerCase()) !== undefined;
+    },
+
+    /** Whether this thread owns at least one run, build or device id. */
+    hasOwned(threadId: string): boolean {
+      return db.prepare(`SELECT 1 FROM owned_ids WHERE thread_id = ? LIMIT 1`).get(threadId) !== undefined;
     },
 
     setPending(projectId: string, on: boolean): void {

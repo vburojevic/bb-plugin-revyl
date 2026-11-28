@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { RevylCliError, type RevylCli } from "../src/revyl-cli";
 import { Store, type Kv } from "../src/store";
-import { Tracker, type ThreadEventRow } from "../src/tracker";
+import { Tracker, isThreadNotFoundError, type ThreadEventRow } from "../src/tracker";
 
 class MemoryKv implements Kv {
   readonly data = new Map<string, unknown>();
@@ -26,7 +26,7 @@ function setup() {
   const events: ThreadEventRow[] = [];
   const responses = new Map<string, unknown>();
   const calls: string[][] = [];
-  const published: string[] = [];
+  const published: Array<{ scope: string; taskIds?: readonly string[] }> = [];
   const cli = {
     async json(args: readonly string[]) {
       calls.push([...args]);
@@ -45,7 +45,7 @@ function setup() {
     listEvents: async (_threadId, afterSeq) => events.filter((row) => row.seq > afterSeq),
     listLatestEvents: async () => [...events].reverse(),
     threadCwd: async () => "/work/app",
-    publish: (scope) => published.push(scope),
+    publish: (scope, taskIds) => published.push({ scope, taskIds }),
     testNames: async () => new Map([["test-a", "add-task"]]),
     targetName: async (kind: string, id: string) => (kind === "test" && id === "test-a" ? "add-task" : null),
     deviceCwd: "/tmp/device",
@@ -332,5 +332,137 @@ describe("Tracker", () => {
     await new Promise((resolve) => setTimeout(resolve, 20));
     process.off("unhandledRejection", onUnhandled);
     expect(unhandled).toEqual([]);
+  });
+
+  it("drops 404 Thread not found cleanly without logging, throwing, or retrying queued follow-ups", async () => {
+    const store = new Store(new MemoryKv());
+    const logs: string[] = [];
+    let calls = 0;
+    const tracker = new Tracker(store, {} as RevylCli, {
+      listEvents: async () => {
+        calls++;
+        throw new Error("HTTP 404: Thread not found");
+      },
+      listLatestEvents: async () => {
+        calls++;
+        throw Object.assign(new Error("Thread not found"), { status: 404 });
+      },
+      threadCwd: async () => null,
+      publish: () => {},
+      testNames: async () => new Map(),
+      targetName: async () => null,
+      deviceCwd: "/tmp/device",
+      now: () => T0,
+      log: (level, message) => logs.push(`${level}:${message}`),
+    });
+
+    const first = tracker.ingest("thr_gone", 5);
+    const second = tracker.ingest("thr_gone", 6);
+    await expect(first).resolves.toBeUndefined();
+    await expect(second).resolves.toBeUndefined();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    // Trailing events after 404 are ignored immediately without another SDK call.
+    await tracker.ingest("thr_gone", 7);
+    expect(calls).toBe(1);
+    expect(logs).toEqual([]);
+    expect(await store.cursor("thr_gone")).toBeNull();
+    expect(isThreadNotFoundError(new Error("HTTP 404: Thread not found"))).toBe(true);
+    expect(isThreadNotFoundError({ status: 404 })).toBe(true);
+    expect(isThreadNotFoundError(new Error("BB request timed out after 75 seconds."))).toBe(false);
+  });
+
+  it("aborts in-flight and queued ingests on cancel without writing stale state or throwing on timeout", async () => {
+    const store = new Store(new MemoryKv());
+    const logs: string[] = [];
+    let observedSignal: AbortSignal | undefined;
+    let releaseRead!: () => void;
+    let reads = 0;
+    const tracker = new Tracker(store, {} as RevylCli, {
+      listLatestEvents: async (_threadId, signal) => {
+        reads++;
+        observedSignal = signal;
+        await new Promise<void>((resolve) => {
+          releaseRead = resolve;
+        });
+        throw new Error("fetch failed");
+      },
+      listEvents: async () => {
+        reads++;
+        return [];
+      },
+      threadCwd: async () => null,
+      publish: () => {},
+      testNames: async () => new Map(),
+      targetName: async () => null,
+      deviceCwd: "/tmp/device",
+      now: () => T0,
+      log: (level, message) => logs.push(`${level}:${message}`),
+    });
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const first = tracker.ingest("thr_del", 1);
+    const second = tracker.ingest("thr_del", 2);
+    // Let listLatestEvents start.
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(observedSignal?.aborted).toBe(false);
+    tracker.cancel("thr_del");
+    expect(observedSignal?.aborted).toBe(true);
+    releaseRead();
+
+    await expect(first).resolves.toBeUndefined();
+    await expect(second).resolves.toBeUndefined();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    process.off("unhandledRejection", onUnhandled);
+
+    expect(reads).toBe(1);
+    expect(logs).toEqual([]);
+    expect(unhandled).toEqual([]);
+    expect(await store.cursor("thr_del")).toBeNull();
+  });
+
+  it("aborts and drops errors cleanly on dispose", async () => {
+    const store = new Store(new MemoryKv());
+    const logs: string[] = [];
+    let observedSignal: AbortSignal | undefined;
+    let rejectRead!: (error: Error) => void;
+    const tracker = new Tracker(store, {} as RevylCli, {
+      listLatestEvents: async (_threadId, signal) => {
+        observedSignal = signal;
+        return new Promise<ThreadEventRow[]>((_resolve, reject) => {
+          rejectRead = reject;
+        });
+      },
+      listEvents: async () => [],
+      threadCwd: async () => null,
+      publish: () => {},
+      testNames: async () => new Map(),
+      targetName: async () => null,
+      deviceCwd: "/tmp/device",
+      now: () => T0,
+      log: (level, message) => logs.push(`${level}:${message}`),
+    });
+
+    const p = tracker.ingest("thr_live", 1);
+    await Promise.resolve();
+    await Promise.resolve();
+    tracker.dispose();
+    expect(observedSignal?.aborted).toBe(true);
+    rejectRead(new Error("BB request timed out after 75 seconds."));
+    await expect(p).resolves.toBeUndefined();
+    expect(logs).toEqual([]);
+  });
+
+  it("includes affected taskIds in publish calls and empty taskIds for device-only updates", async () => {
+    const t = setup();
+    await t.tracker.recordDevice("thr", "sess-1", "run-1", "ios");
+    await t.tracker.recordStart("thr", "test", TASK, "test-a");
+    expect(t.published).toEqual([
+      { scope: "thr", taskIds: [] },
+      { scope: "thr", taskIds: [TASK] },
+    ]);
   });
 });

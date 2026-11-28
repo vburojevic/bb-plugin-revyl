@@ -16,17 +16,17 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { experimental_PluginRpcRefusal as PluginRpcRefusal, type BbPluginApi } from "@get-bb/plugin-sdk";
 
 import { CatalogService, readProjectLink } from "./src/catalog";
 import { REALTIME_RUNS, REALTIME_THREAD_STATE, rpcContract } from "./src/contract";
-import { endedLabel } from "./src/shared";
+import { STILL_ROUTE, endedLabel } from "./src/shared";
 import { isActive, type CliStatus, type Run, type RunKind, type Session, type SessionEnd } from "./src/model";
 import { RevylCli, RevylCliError, firstLine, locateRevyl } from "./src/revyl-cli";
 import { arr, mapHistory, mapTestReport, mapWorkflowStatus, num, obj, str, tidyLogLine } from "./src/revyl-json";
 import { PAGE_SCOPE, PINNED_SCOPE, Store, scopeOf } from "./src/store";
-import { EVENT_PAGE, TICK_MS, Tracker, newRun, type ThreadEventRow } from "./src/tracker";
+import { EVENT_PAGE, TICK_MS, Tracker, isThreadNotFoundError, newRun, type ThreadEventRow } from "./src/tracker";
 import { BASE_INSTRUCTIONS, CAPS, deviceDirective, formatRunsForCli, testOnRevylInstructions } from "./src/agent-text";
 import { MODE_MIGRATIONS, createModeStore, isNewThreadStart } from "./src/mode";
 import { PROXY_ROUTE, REVYL_API, handleProxy, signThreadToken, verifyThreadToken } from "./src/proxy";
@@ -42,23 +42,46 @@ const CWD_TTL_MS = 5 * 60_000;
 
 export default async function plugin(bb: BbPluginApi) {
   let disposed = false;
+  const disposeController = new AbortController();
   bb.onDispose(() => {
     disposed = true;
+    disposeController.abort();
   });
   const safely = <T>(label: string, work: () => T): T | undefined => {
     if (disposed) return undefined;
     try {
       return work();
     } catch (error) {
-      if (!disposed) bb.log.warn(`${label}: ${error instanceof Error ? error.message : String(error)}`);
+      if (!disposed) {
+        try {
+          bb.log.warn(`${label}: ${error instanceof Error ? error.message : String(error)}`);
+        } catch {
+          // Handle disposed concurrently.
+        }
+      }
       return undefined;
     }
   };
   const detach = (label: string, work: Promise<unknown>) => {
     work.catch((error) => {
-      if (!disposed) bb.log.warn(`${label}: ${error instanceof Error ? error.message : String(error)}`);
+      if (!disposed && !isThreadNotFoundError(error)) {
+        safely("log", () => bb.log.warn(`${label}: ${error instanceof Error ? error.message : String(error)}`));
+      }
     });
   };
+  const sleep = (ms: number) =>
+    new Promise<void>((resolve) => {
+      if (disposed || disposeController.signal.aborted) return resolve();
+      const timer = setTimeout(() => {
+        disposeController.signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      disposeController.signal.addEventListener("abort", onAbort, { once: true });
+    });
 
   const settings = bb.settings.define({
     apiKey: {
@@ -110,7 +133,11 @@ export default async function plugin(bb: BbPluginApi) {
   const db = bb.storage.database();
   bb.storage.migrate(db, MODE_MIGRATIONS);
   const modes = createModeStore(db);
-  const stills = createStillStore(db);
+  const stillsDir =
+    typeof db.name === "string" && db.name !== "" && db.name !== ":memory:"
+      ? join(dirname(db.name), "stills")
+      : join(bb.server.experimental_dataDir, "plugins", bb.pluginId, "stills");
+  const stills = createStillStore(db, { dir: stillsDir });
   let proxySecret = await bb.storage.kv.get<string>("proxy-secret");
   if (typeof proxySecret !== "string" || proxySecret.length < 32) {
     proxySecret = randomBytes(32).toString("hex");
@@ -118,9 +145,14 @@ export default async function plugin(bb: BbPluginApi) {
   }
   const secret = proxySecret;
   const store = new Store(bb.storage.kv);
+  await store.prime();
   const catalog = new CatalogService(cli);
 
-  const publishRuns = (scope: string) => safely("publish runs", () => bb.realtime.publish(REALTIME_RUNS, { scope }));
+  const isTrackedThread = (threadId: string): boolean => !disposed && (modes.isOn(threadId) || store.hasActiveWork(threadId));
+  const publishRuns = (scope: string, taskIds?: readonly string[]) =>
+    safely("publish runs", () => bb.realtime.publish(REALTIME_RUNS, taskIds === undefined ? { scope } : { scope, taskIds: [...taskIds] }));
+  const stillUrl = (threadId: string, sessionId: string, n: number) =>
+    `/api/v1/plugins/${bb.pluginId}/http${STILL_ROUTE}?thread=${encodeURIComponent(threadId)}&session=${encodeURIComponent(sessionId)}&n=${n}`;
 
   // --- Devices --------------------------------------------------------------
   /** Mark a device ended, once, with who or what ended it. */
@@ -129,7 +161,7 @@ export default async function plugin(bb: BbPluginApi) {
     await store.updateSessions(threadId, (sessions) =>
       sessions.map((session) => (sessionIds.has(session.sessionId) && session.stoppedAt === null ? { ...session, stoppedAt: now, endedBy: by } : session)),
     );
-    publishRuns(threadId);
+    publishRuns(threadId, []);
   };
 
   /**
@@ -137,24 +169,32 @@ export default async function plugin(bb: BbPluginApi) {
    * (`revyl device info` does not include them). Best effort.
    */
   const loadSessionDetails = async (threadId: string, sessionId: string, attempt = 1): Promise<void> => {
+    if (disposed) return;
     const key = await currentKey();
-    if (key === null) return;
+    if (key === null || disposed) return;
     const response = await fetch(`${REVYL_API}/api/v1/execution/device-sessions/${encodeURIComponent(sessionId)}`, {
       headers: { authorization: `Bearer ${key}`, accept: "application/json", "user-agent": "bb-plugin-revyl" },
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.any([AbortSignal.timeout(15_000), disposeController.signal]),
     });
+    if (disposed) {
+      await response.body?.cancel().catch(() => undefined);
+      return;
+    }
     if (!response.ok) await response.body?.cancel().catch(() => undefined);
     const raw = response.ok ? obj(await response.json()) : {};
+    if (disposed) return;
     if (str(raw.app_name) === null && str(raw.build_version) === null) {
       // A session record can trail the start by a moment.
       if (attempt < 3) {
-        await new Promise((resolve) => setTimeout(resolve, 10_000));
+        await sleep(10_000);
+        if (disposed) return;
         return loadSessionDetails(threadId, sessionId, attempt + 1);
       }
       return;
     }
     // The thread may have been deleted meanwhile; never recreate its record.
     if (!(await store.sessions(threadId)).some((session) => session.sessionId === sessionId)) return;
+    if (disposed) return;
     await store.updateSessions(threadId, (sessions) =>
       sessions.map((session) =>
         session.sessionId === sessionId
@@ -168,7 +208,7 @@ export default async function plugin(bb: BbPluginApi) {
           : session,
       ),
     );
-    publishRuns(threadId);
+    publishRuns(threadId, []);
   };
 
   /**
@@ -210,11 +250,13 @@ export default async function plugin(bb: BbPluginApi) {
     ok: boolean,
     image: Uint8Array | null,
   ) => {
+    if (disposed) return;
     const described = describeDeviceAction(action, body, ok);
     if (described === null) return;
     const session = (await store.sessions(threadId)).find((candidate) => candidate.workflowRunId === runId || candidate.sessionId === runId);
-    if (session === undefined) return;
-    const still = image === null ? null : stills.add(threadId, session.sessionId, image);
+    if (session === undefined || disposed) return;
+    const still = image === null ? null : await stills.addCompressed(threadId, session.sessionId, image);
+    if (disposed) return;
     const now = Date.now();
     await store.updateSessions(threadId, (sessions) =>
       sessions.map((other) =>
@@ -223,7 +265,7 @@ export default async function plugin(bb: BbPluginApi) {
           : other,
       ),
     );
-    publishRuns(threadId);
+    publishRuns(threadId, []);
   };
 
   // The machine the bb server runs on: the only one whose paths the CLI can use.
@@ -278,22 +320,24 @@ export default async function plugin(bb: BbPluginApi) {
   };
 
   const tracker = new Tracker(store, cli, {
-    listEvents: async (threadId, afterSeq) => {
+    listEvents: async (threadId, afterSeq, signal) => {
       const rows = await bb.sdk.threads.events.list({
         threadId,
         afterSeq: String(afterSeq),
         limit: String(EVENT_PAGE),
         order: "asc",
         types: ["item/started", "item/completed"],
+        signal,
       });
       return rows as unknown as ThreadEventRow[];
     },
-    listLatestEvents: async (threadId) => {
+    listLatestEvents: async (threadId, signal) => {
       const rows = await bb.sdk.threads.events.list({
         threadId,
         limit: String(EVENT_PAGE),
         order: "desc",
         types: ["item/started", "item/completed"],
+        signal,
       });
       return rows as unknown as ThreadEventRow[];
     },
@@ -314,6 +358,7 @@ export default async function plugin(bb: BbPluginApi) {
     log: (level, message, detail) =>
       safely("log", () => bb.log[level](detail === undefined ? message : `${message} ${JSON.stringify(detail)}`)),
   });
+  bb.onDispose(() => tracker.dispose());
 
   // --- Status, cached so the card and settings can ask often. -------------
   /**
@@ -586,7 +631,7 @@ export default async function plugin(bb: BbPluginApi) {
       // follow it if the run has not stopped yet.
       const next = await tracker.poll(run);
       await store.updateRuns(scope, (runs) => runs.map((other) => (other.key === run.key ? next : other)));
-      publishRuns(scope);
+      publishRuns(scope, next.taskId === null ? [] : [next.taskId]);
       return next;
     },
 
@@ -598,7 +643,7 @@ export default async function plugin(bb: BbPluginApi) {
         removed = runs.length - kept.length;
         return kept;
       });
-      publishRuns(scope);
+      publishRuns(scope, []);
       return { removed };
     },
 
@@ -629,10 +674,11 @@ export default async function plugin(bb: BbPluginApi) {
     },
 
     device_still: async ({ threadId, sessionId, n, pin }) => {
-      const still = stills.get(threadId, sessionId, n);
+      const still = stills.getMeta(threadId, sessionId, n);
       if (still === null) return null;
       if (pin === true) stills.pin(threadId, sessionId, still.n);
-      return { n: still.n, takenAt: still.takenAt, dataUrl: `data:image/png;base64,${still.png.toString("base64")}` };
+      const url = stillUrl(threadId, sessionId, still.n);
+      return { n: still.n, takenAt: still.takenAt, url, dataUrl: url };
     },
 
     billing: async () => {
@@ -784,7 +830,7 @@ export default async function plugin(bb: BbPluginApi) {
       modes.own(threadId, sessionId, str(raw.workflow_run_id));
       const listed = await store.updateSessions(threadId, (sessions) => [session, ...sessions.filter((other) => other.sessionId !== sessionId)]);
       stills.keepOnly(threadId, listed.map((other) => other.sessionId));
-      publishRuns(threadId);
+      publishRuns(threadId, []);
       detach("load device details", loadSessionDetails(threadId, sessionId));
       return session;
     },
@@ -847,10 +893,13 @@ export default async function plugin(bb: BbPluginApi) {
 
   // --- Thread events ------------------------------------------------------
   bb.events.on("experimental_thread.events", ({ thread, sequence }) => {
+    if (!isTrackedThread(thread.id)) return;
     detach("ingest", tracker.ingest(thread.id, Number(sequence)));
   });
-  const publishThreadState = (threadId: string, busy: boolean) =>
+  const publishThreadState = (threadId: string, busy: boolean) => {
+    if (!isTrackedThread(threadId)) return;
     safely("publish thread state", () => bb.realtime.publish(REALTIME_THREAD_STATE, { threadId, busy }));
+  };
   bb.events.on("thread.active", ({ thread }) => publishThreadState(thread.id, true));
   bb.events.on("thread.idle", ({ thread }) => publishThreadState(thread.id, false));
   bb.events.on("thread.failed", ({ thread }) => publishThreadState(thread.id, false));
@@ -858,55 +907,82 @@ export default async function plugin(bb: BbPluginApi) {
   // runs, builds and devices it started, and only those marked once Revyl
   // accepted the stop.
   const cleanUpThread = async (threadId: string) => {
+    if (disposed || (!modes.hasOwned(threadId) && !store.hasActiveWork(threadId))) return;
     const runs = (await store.runs(threadId)).filter((run) => isActive(run.status) && run.taskId !== null && modes.owns(threadId, run.taskId));
+    if (disposed) return;
     const live = (await store.sessions(threadId)).filter((session) => session.stoppedAt === null && modes.owns(threadId, session.sessionId));
+    if (disposed) return;
     const done = new Set<string>();
+    const cancelledRuns: string[] = [];
     for (const run of runs) {
+      if (disposed) return;
       const result = await cli.exec([run.kind, "cancel", run.taskId!], { cwd: deviceCwd, timeoutMs: 30_000 }).catch(() => null);
-      if (result?.exitCode === 0) done.add(run.taskId!);
+      if (result?.exitCode === 0) {
+        done.add(run.taskId!);
+        cancelledRuns.push(run.taskId!);
+      }
     }
     for (const session of live) {
+      if (disposed) return;
       if (await stopDevice(session.sessionId).catch(() => false)) done.add(session.sessionId);
     }
-    if (done.size === 0) return;
+    if (done.size === 0 || disposed) return;
     const now = Date.now();
     await store.updateRuns(threadId, (current) =>
       current.map((run) => (run.taskId !== null && done.has(run.taskId) ? { ...run, status: "cancelled" as const, finishedAt: now, updatedAt: now } : run)),
     );
+    if (disposed) return;
     await endSession(threadId, done, "archived");
     const stopped = live.filter((session) => done.has(session.sessionId)).length;
-    bb.log.info(`stopped ${stopped} device(s) and cancelled ${done.size - stopped} run(s) of an archived thread`);
-    publishRuns(threadId);
+    safely("log", () => bb.log.info(`stopped ${stopped} device(s) and cancelled ${done.size - stopped} run(s) of an archived thread`));
+    if (cancelledRuns.length > 0) publishRuns(threadId, cancelledRuns);
   };
   bb.events.on("thread.archived", ({ thread }) =>
     detach(
       "clean up thread",
-      cleanUpThread(thread.id).finally(() => stills.dropUnpinned(thread.id)),
-    ),
-  );
-  bb.events.on("thread.deleted", ({ thread }) =>
-    detach(
-      "forget thread",
-      cleanUpThread(thread.id).finally(async () => {
-        modes.forget(thread.id);
-        stills.forgetThread(thread.id);
-        await store.forgetThread(thread.id);
+      cleanUpThread(thread.id).finally(() => {
+        if (!disposed) safely("drop unpinned stills", () => stills.dropUnpinned(thread.id));
       }),
     ),
   );
+  bb.events.on("thread.deleted", ({ thread }) => {
+    tracker.cancel(thread.id);
+    cwdCache.delete(thread.id);
+    safely("forget stills", () => stills.forgetThread(thread.id));
+    detach(
+      "forget thread",
+      cleanUpThread(thread.id).finally(async () => {
+        if (disposed) return;
+        safely("forget modes", () => modes.forget(thread.id));
+        safely("forget stills", () => stills.forgetThread(thread.id));
+        await store.forgetThread(thread.id);
+      }),
+    );
+  });
 
   // --- Poller -------------------------------------------------------------
   // bb does not replay thread events sent while the plugin was not loaded.
-  // Catch up on threads that were busy recently, once per load.
+  // Catch up on Revyl threads that were busy recently, once per load.
   const catchUp = async (signal: AbortSignal) => {
+    if (signal.aborted || disposed) return;
+    if (!modes.hasAnyOn() && !store.hasAnyActiveWork()) return;
     const threads = await bb.sdk.threads.list({ limit: 40 });
     const recent = threads.filter(
-      (thread) => thread.status === "active" || Date.now() - Number(thread.updatedAt ?? 0) < 30 * 60_000,
+      (thread) =>
+        isTrackedThread(thread.id) &&
+        (thread.status === "active" || Date.now() - Number(thread.updatedAt ?? 0) < 30 * 60_000),
     );
     for (const thread of recent) {
-      if (signal.aborted) return;
-      const [latest] = await bb.sdk.threads.events.list({ threadId: thread.id, limit: "1", order: "desc" });
-      if (latest !== undefined) await tracker.ingest(thread.id, Number(latest.seq));
+      if (signal.aborted || disposed) return;
+      try {
+        const [latest] = await bb.sdk.threads.events.list({ threadId: thread.id, limit: "1", order: "desc", signal });
+        if (latest !== undefined && !signal.aborted && !disposed) {
+          await tracker.ingest(thread.id, Number(latest.seq));
+        }
+      } catch (error) {
+        if (signal.aborted || disposed || isThreadNotFoundError(error)) continue;
+        safely("catch up", () => bb.log.warn(`catch up: ${error instanceof Error ? error.message : String(error)}`));
+      }
     }
   };
 
@@ -981,6 +1057,29 @@ export default async function plugin(bb: BbPluginApi) {
     bb.http.route(method, PROXY_ROUTE, (context) => handleProxy(context.req.raw, proxyDeps), { auth: "none" });
   }
 
+  // Device stills served from disk with immutable browser caching.
+  bb.http.route("GET", STILL_ROUTE, (c) => {
+    const threadId = c.req.query("thread") ?? "";
+    const sessionId = (c.req.query("session") ?? "").toLowerCase();
+    const rawN = c.req.query("n") ?? "";
+    if (
+      !/^[A-Za-z0-9_-]{1,100}$/.test(threadId) ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sessionId) ||
+      !/^[1-9][0-9]{0,6}$/.test(rawN)
+    ) {
+      return c.text("Bad request", 400);
+    }
+    const still = stills.get(threadId, sessionId, Number(rawN));
+    if (still === null) return c.text("Not found", 404);
+    return new Response(new Uint8Array(still.bytes), {
+      headers: {
+        "content-type": still.mime,
+        "cache-control": "private, max-age=31536000, immutable",
+        "x-content-type-options": "nosniff",
+      },
+    });
+  });
+
   // The agent's environment, for threads with Test on Revyl on: revyl talks to
   // the proxy above with a token for that thread alone.
   const contributeEnv = bb.providers?.experimental_contributeEnv;
@@ -1027,7 +1126,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (start && !modes.known(thread.id) && modes.claimPending(context.project.id)) {
       modes.set(thread.id, true);
       bb.log.info("test on revyl on for a new thread");
-      publishRuns(thread.id);
+      publishRuns(thread.id, []);
     }
     return { action: "proceed" };
   });
@@ -1124,7 +1223,7 @@ export default async function plugin(bb: BbPluginApi) {
         }
         if (set !== null) {
           modes.set(threadId, set);
-          publishRuns(threadId);
+          publishRuns(threadId, []);
         }
         const on = modes.isOn(threadId);
         return {
@@ -1173,6 +1272,19 @@ export default async function plugin(bb: BbPluginApi) {
   detach(
     "prune pinned",
     store.updateRuns(PINNED_SCOPE, (runs) => runs.filter((run) => isActive(run.status) || Date.now() - run.updatedAt < 86_400_000)),
+  );
+  // Migrate any legacy inline still BLOBs out to disk, prune old unpinned stills, and reclaim SQLite space.
+  detach(
+    "maintain stills",
+    stills.maintain(() => disposed).then((stats) => {
+      if (!disposed && (stats.migrated > 0 || stats.pruned > 0 || stats.orphansRemoved > 0)) {
+        safely("log", () =>
+          bb.log.info(
+            `stills maintenance: migrated ${stats.migrated}, pruned ${stats.pruned}, removed ${stats.orphansRemoved} orphan(s)`,
+          ),
+        );
+      }
+    }),
   );
   bb.log.info("loaded");
 }

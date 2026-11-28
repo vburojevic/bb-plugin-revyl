@@ -138,7 +138,7 @@ export const rpcContract = defineRpcContract({
   /** One kept screenshot of a thread's device: by number, or the latest. `pin` keeps it past the latest few. */
   device_still: {
     input: z.object({ threadId: id, sessionId: uuid, n: z.number().int().positive().nullable(), pin: z.boolean().optional() }).strict(),
-    output: z.object({ n: z.number(), takenAt: z.number(), dataUrl: z.string() }).nullable(),
+    output: z.object({ n: z.number(), takenAt: z.number(), url: z.string(), dataUrl: z.string() }).nullable(),
   },
   /** The Revyl plan: minutes left and what a minute costs. Cached for a few minutes. */
   billing: {

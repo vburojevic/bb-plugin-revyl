@@ -30,7 +30,7 @@ function DeviceCard({ sessionId, n, threadId }: { sessionId: string; n: number |
   const panel = useAppPanel();
   const { data } = useThreadRuns(threadId);
   const session = data?.sessions.find((candidate) => candidate.sessionId === sessionId) ?? null;
-  const [still, setStill] = useState<{ n: number; takenAt: number; dataUrl: string } | null | undefined>(undefined);
+  const [still, setStill] = useState<{ n: number; takenAt: number; url: string } | null | undefined>(undefined);
   const [error, setError] = useState<string | null>(null);
   // Without a number the card follows the latest screenshot.
   const version = n === null ? (session?.lastStill ?? null) : n;
@@ -64,7 +64,7 @@ function DeviceCard({ sessionId, n, threadId }: { sessionId: string; n: number |
         {still === undefined && error === null ? (
           <Skeleton className="aspect-[9/19.5] w-full rounded-lg" />
         ) : still ? (
-          <img src={still.dataUrl} alt={`Screenshot ${still.n} of ${session?.appName ?? "the device"}`} className="w-full rounded-lg border border-border" />
+          <img src={still.url} alt={`Screenshot ${still.n} of ${session?.appName ?? "the device"}`} className="w-full rounded-lg border border-border" />
         ) : (
           <div className="grid aspect-[9/19.5] w-full place-items-center rounded-lg border border-dashed border-border p-2 text-center text-[11px] text-muted-foreground">
             {error ?? (n === null ? "No screenshot yet" : "This screenshot is no longer kept")}

@@ -13,20 +13,28 @@ describe("mode store", () => {
   it("switches a thread and forgets it", () => {
     const modes = store();
     expect(modes.isOn("t1")).toBe(false);
+    expect(modes.hasAnyOn()).toBe(false);
     modes.set("t1", true);
     expect(modes.isOn("t1")).toBe(true);
+    expect(modes.hasAnyOn()).toBe(true);
+    modes.set("t1", false);
+    expect(modes.hasAnyOn()).toBe(false);
     modes.forget("t1");
     expect(modes.known("t1")).toBe(false);
   });
 
   it("owns only the ids recorded for that thread", () => {
     const modes = store();
+    expect(modes.hasOwned("t1")).toBe(false);
     modes.own("t1", "ABC", null, "def");
+    expect(modes.hasOwned("t1")).toBe(true);
     expect(modes.owns("t1", "abc")).toBe(true);
     expect(modes.owns("t1", "DEF")).toBe(true);
     expect(modes.owns("t2", "abc")).toBe(false);
+    expect(modes.hasOwned("t2")).toBe(false);
     modes.forget("t1");
     expect(modes.owns("t1", "abc")).toBe(false);
+    expect(modes.hasOwned("t1")).toBe(false);
   });
 
   it("lets the first message of a new thread claim a fresh project flag once", () => {
