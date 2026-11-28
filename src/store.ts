@@ -78,9 +78,11 @@ export class Store {
   }
 
   async activeScopes(): Promise<string[]> {
-    const scopes = (await this.kv.get<string[]>(ACTIVE_KEY)) ?? [];
-    this.activeScopeSet = new Set(scopes);
-    return scopes;
+    return this.withLock(ACTIVE_KEY, async () => {
+      const scopes = (await this.kv.get<string[]>(ACTIVE_KEY)) ?? [];
+      this.activeScopeSet = new Set(scopes);
+      return scopes;
+    });
   }
 
   /** Apply `change` to a scope's runs; returns the new list. */
@@ -108,9 +110,11 @@ export class Store {
 
   /** Scopes that have a device session not yet seen to end. */
   async liveSessionScopes(): Promise<string[]> {
-    const scopes = (await this.kv.get<string[]>(LIVE_SESSIONS_KEY)) ?? [];
-    this.liveSessionScopeSet = new Set(scopes);
-    return scopes;
+    return this.withLock(LIVE_SESSIONS_KEY, async () => {
+      const scopes = (await this.kv.get<string[]>(LIVE_SESSIONS_KEY)) ?? [];
+      this.liveSessionScopeSet = new Set(scopes);
+      return scopes;
+    });
   }
 
   async findRun(taskId: string, scopes: readonly string[]): Promise<{ scope: string; run: Run } | null> {
@@ -144,7 +148,7 @@ export class Store {
 
   private async markIn(key: string, scope: string, present: boolean): Promise<void> {
     const cached = key === ACTIVE_KEY ? this.activeScopeSet : key === LIVE_SESSIONS_KEY ? this.liveSessionScopeSet : null;
-    if (cached !== null && cached.has(scope) === present) return;
+    if (!this.locks.has(key) && cached !== null && cached.has(scope) === present) return;
     await this.withLock(key, async () => {
       const scopes = new Set((await this.kv.get<string[]>(key)) ?? []);
       if (present === scopes.has(scope)) {

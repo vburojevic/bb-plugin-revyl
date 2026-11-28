@@ -250,9 +250,9 @@ export function createStillStore(db: Database.Database, optionsOrNow: StillStore
 
   return {
     /** Keep a screenshot; returns its number, or null when it is not an image we keep. */
-    add(threadId: string, sessionId: string, image: Uint8Array, mime?: StillMime): number | null {
-      const detected = mime ?? detectImageFormat(image);
-      if (detected === null || detectImageFormat(image) === null || image.length > MAX_STILL_BYTES) return null;
+    add(threadId: string, sessionId: string, image: Uint8Array): number | null {
+      const detected = detectImageFormat(image);
+      if (detected === null || image.length > MAX_STILL_BYTES) return null;
       const { n, evicted } = db.transaction(() => {
         const row = db.prepare(`SELECT MAX(n) AS n FROM device_stills WHERE session_id = ?`).get(sessionId) as { n: number | null };
         const nextN = (row.n ?? 0) + 1;
@@ -288,7 +288,7 @@ export function createStillStore(db: Database.Database, optionsOrNow: StillStore
     async addCompressed(threadId: string, sessionId: string, raw: Uint8Array): Promise<number | null> {
       if (detectImageFormat(raw) === null || raw.length > MAX_RAW_STILL_BYTES) return null;
       const compressed = await compress(raw);
-      return this.add(threadId, sessionId, compressed.bytes, compressed.mime);
+      return this.add(threadId, sessionId, compressed.bytes);
     },
 
     /** Metadata for one screenshot by number, or the latest; reads no image bytes. */
@@ -365,11 +365,6 @@ export function createStillStore(db: Database.Database, optionsOrNow: StillStore
       }
       const mime = normalizeMime(row.mime);
       return { n: row.n, takenAt: row.taken_at, bytes, mime, png: bytes };
-    },
-
-    /** Whether this thread has any kept stills. */
-    hasAny(threadId: string): boolean {
-      return db.prepare(`SELECT 1 FROM device_stills WHERE thread_id = ? LIMIT 1`).get(threadId) !== undefined;
     },
 
     /** Keep this screenshot past the latest few: a reply shows it. */
@@ -453,14 +448,16 @@ export function createStillStore(db: Database.Database, optionsOrNow: StillStore
           }
           const compressed = await compress(row.png);
           if (isDisposed()) return result;
+          const migratedMime = detectImageFormat(compressed.bytes);
+          if (migratedMime === null) continue;
           const stillExists = db.prepare(`SELECT 1 FROM device_stills WHERE session_id = ? AND n = ?`).get(row.session_id, row.n) !== undefined;
           if (!stillExists) continue;
-          const fileName = stillFileName(row.thread_id, row.session_id, row.n, compressed.mime);
+          const fileName = stillFileName(row.thread_id, row.session_id, row.n, migratedMime);
           writeStillFile(dir, fileName, compressed.bytes);
           db.prepare(`UPDATE device_stills SET png = ?, file_name = ?, mime = ?, bytes = ? WHERE session_id = ? AND n = ?`).run(
             EMPTY_BLOB,
             fileName,
-            compressed.mime,
+            migratedMime,
             compressed.bytes.length,
             row.session_id,
             row.n,

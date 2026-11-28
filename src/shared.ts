@@ -14,32 +14,26 @@ export const isActive = (status: string): boolean => ACTIVE.has(status);
 
 /**
  * Whether a `REALTIME_RUNS` event can affect a single tracked run (`useRun`).
- * Filters by `taskIds` / `runId` when present, and by `scope` against the
- * thread or pinned/page scope so unrelated threads and device-only publishes
- * never trigger refetches.
+ * Filters by `taskIds` when present, and falls back to `scope` when `taskIds`
+ * is absent so unrelated threads and device-only publishes never trigger refetches.
  */
 export function shouldRefetchRun(
   payload: unknown,
   target: { taskId: string; threadId: string | null; runThreadId?: string | null },
 ): boolean {
-  const event = payload as { scope?: unknown; taskIds?: unknown; runId?: unknown } | null;
-  const scope = typeof event?.scope === "string" ? event.scope : undefined;
-  const expectedScope = target.runThreadId ?? target.threadId;
+  const event = payload as { scope?: unknown; taskIds?: unknown } | null;
   const normalizedTaskId = target.taskId.toLowerCase();
 
   if (Array.isArray(event?.taskIds)) {
-    if (!event.taskIds.some((id) => typeof id === "string" && id.toLowerCase() === normalizedTaskId)) {
-      return false;
-    }
-  } else if (typeof event?.runId === "string") {
-    if (event.runId.toLowerCase() !== normalizedTaskId) return false;
+    return event.taskIds.some((id) => typeof id === "string" && id.toLowerCase() === normalizedTaskId);
   }
 
+  const scope = typeof event?.scope === "string" ? event.scope : undefined;
   if (scope !== undefined) {
+    const expectedScope = target.runThreadId ?? target.threadId;
     if (expectedScope !== null) {
       return scope === expectedScope || scope === "_pinned";
     }
-    if (Array.isArray(event?.taskIds) || typeof event?.runId === "string") return true;
     return scope === "_page" || scope === "_pinned";
   }
 
