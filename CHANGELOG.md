@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.8
+
+- Gate experimental_thread.events and thread-state publishes to Revyl-enabled threads only
+- Per-thread AbortController cancellation on delete and scoped REALTIME_RUNS taskIds
+- Disk-backed compressed device stills served over authenticated GET /still with startup BLOB migration
+
 ## 0.2.7
 
 - A failed test says which step it stopped at and Revyl's reason: on the run card, on its reply card ("failed at step 4 of 4") and in `bb revyl runs`.
