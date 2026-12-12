@@ -305,7 +305,7 @@ export default async function plugin(bb: BbPluginApi) {
   const projectRoot = async (projectId: string | null): Promise<string | null> => {
     if (projectId === null) return null;
     try {
-      const environments = await bb.sdk.environments.list({ projectId });
+      const environments = await bb.sdk.environments.list({ projectId, limit: 200 });
       const list = Array.isArray(environments) ? environments : (obj(environments).environments as unknown[]) ?? [];
       const candidates = (list as Array<Record<string, unknown>>)
         .filter((environment) => typeof environment.path === "string" && existsSync(environment.path as string))
