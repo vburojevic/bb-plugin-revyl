@@ -16,7 +16,8 @@ python3 - "$OUT" <<'PY'
 import json,sys,statistics as st
 out=sys.argv[1]
 rows={s:[json.loads(l) for l in open(f"{out}/{s}.jsonl")] for s in ("base","change")}
-for k in ("invocations","sdkCalls","kvGetsPerTick","tickUs","isOnNs","workloadMs"):
+for k in ("invocations","sdkCalls","threadRunsSdkCalls","kvGetsPerTick","tickUs","isOnNs","workloadMs"):
+  if not all(k in r for r in rows["base"]+rows["change"]): continue
   b=[r[k] for r in rows["base"]]; c=[r[k] for r in rows["change"]]
   mb,mc=st.median(b),st.median(c)
   pct=(mc-mb)/mb*100 if mb else float('nan')

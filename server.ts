@@ -557,11 +557,14 @@ export default async function plugin(bb: BbPluginApi) {
     },
     status: ({ refresh }) => readStatus(refresh === true),
 
-    thread_runs: async ({ threadId }) => ({
-      runs: await store.runs(threadId),
-      sessions: await store.sessions(threadId),
-      agentBusy: await agentBusy(threadId),
-    }),
+    thread_runs: async ({ threadId }) => {
+      const [runs, sessions] = await Promise.all([store.runs(threadId), store.sessions(threadId)]);
+      // Busy matters only to a live device's touch lock. Every composer asks
+      // here, so a thread without a live device skips the lookup; the
+      // thread-state signal and the refetch a new device publishes keep it current.
+      const live = sessions.some((session) => session.stoppedAt === null);
+      return { runs, sessions, agentBusy: live && (await agentBusy(threadId)) };
+    },
 
     page_runs: async () => ({ runs: await store.runs(PAGE_SCOPE) }),
 

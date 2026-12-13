@@ -77,6 +77,10 @@ it("busy day", async () => {
   const workloadMs = performance.now() - started;
   await new Promise((done) => setTimeout(done, 50));
   const workSdkCalls = sdkCalls;
+  // Composers opening threads without devices: each asks for the thread's runs.
+  sdkCalls = 0;
+  for (let index = 0; index < 200; index++) await harness.callRpc("thread_runs", { threadId: plain[index % THREADS]!.id });
+  const threadRunsSdkCalls = sdkCalls;
   service.controller.abort();
   await service.done.catch(() => undefined);
   await harness.dispose();
@@ -121,7 +125,7 @@ it("busy day", async () => {
   db.close();
 
   rmSync(dataDir, { recursive: true, force: true });
-  const line = JSON.stringify({ root: ROOT, invocations, workloadMs, sdkCalls: workSdkCalls, kvGetsPerTick, tickUs, isOnNs, on });
+  const line = JSON.stringify({ root: ROOT, invocations, workloadMs, sdkCalls: workSdkCalls, threadRunsSdkCalls, kvGetsPerTick, tickUs, isOnNs, on });
   console.log(`BENCH ${line}`);
   if (process.env.BENCH_OUT) appendFileSync(process.env.BENCH_OUT, `${line}\n`);
   expect(invocations).toBeGreaterThan(0);

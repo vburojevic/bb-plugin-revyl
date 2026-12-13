@@ -34,6 +34,8 @@ async function loadPlugin(options: {
   eventsList?: (args: { threadId: string; signal?: AbortSignal }) => Promise<unknown[]>;
   threadsList?: () => Promise<unknown[]>;
   archived?: readonly string[];
+  status?: string;
+  onGet?: (threadId: string) => void;
 } = {}) {
   const dataDir = makeTempDir();
   const host = createFakePluginHost({
@@ -43,8 +45,14 @@ async function loadPlugin(options: {
     sdk: {
       threads: {
         list: (async () => (options.threadsList ? options.threadsList() : [])) as never,
-        get: (async ({ threadId }: { threadId: string }) =>
-          makeThreadResponse({ id: threadId, archivedAt: options.archived?.includes(threadId) ? 1 : null })) as never,
+        get: (async ({ threadId }: { threadId: string }) => {
+          options.onGet?.(threadId);
+          return makeThreadResponse({
+            id: threadId,
+            archivedAt: options.archived?.includes(threadId) ? 1 : null,
+            ...(options.status === undefined ? {} : { status: options.status }),
+          } as never);
+        }) as never,
         events: {
           list: (async (args: { threadId: string; signal?: AbortSignal }) => (options.eventsList ? options.eventsList(args) : [])) as never,
         },
@@ -326,3 +334,22 @@ describe("thread event listeners", () => {
     expect(listeners(harness).events).toBe(0);
   });
 });
+
+describe("thread_runs", () => {
+  it("asks bb whether the agent is busy only for a thread with a live device", async () => {
+    const asked: string[] = [];
+    const { bb, harness } = await loadPlugin({ status: "active", onGet: (threadId) => asked.push(threadId) });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    asked.length = 0;
+
+    expect(await harness.callRpc("thread_runs", { threadId: "thr_plain" })).toMatchObject({ runs: [], sessions: [], agentBusy: false });
+    expect(asked).toEqual([]);
+
+    await bb.storage.kv.set("sessions:thr_dev", [
+      { sessionId: SESSION_ID, threadId: "thr_dev", platform: "ios", appName: null, screenWidth: null, screenHeight: null, startedAt: 1, stoppedAt: null, origin: "agent", idleTimeoutSeconds: null },
+    ]);
+    expect(await harness.callRpc("thread_runs", { threadId: "thr_dev" })).toMatchObject({ agentBusy: true });
+    expect(asked).toEqual(["thr_dev"]);
+  });
+});
+
