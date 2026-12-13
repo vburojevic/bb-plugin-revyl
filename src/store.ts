@@ -74,7 +74,7 @@ export class Store {
    * read: every later change goes through this store, so the copies stay exact.
    */
   isIdle(): boolean {
-    return this.activeScopeSet?.size === 0 && this.liveSessionScopeSet?.size === 0 && this.locks.size === 0;
+    return this.activeScopeSet?.size === 0 && this.liveSessionScopeSet?.size === 0;
   }
 
   /** Whether some thread (not the page or pinned scope) has a run in flight or a live device. */

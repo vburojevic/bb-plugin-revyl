@@ -84,13 +84,6 @@ export function createModeStore(db: Database.Database, now: () => number = Date.
   for (const row of db.prepare(`SELECT thread_id, on_revyl FROM thread_modes`).all() as Array<{ thread_id: string; on_revyl: number }>) {
     modes.set(row.thread_id, row.on_revyl === 1);
   }
-  let onCount = [...modes.values()].filter(Boolean).length;
-  const remember = (threadId: string, on: boolean | null) => {
-    const was = modes.get(threadId) === true;
-    if (on === null) modes.delete(threadId);
-    else modes.set(threadId, on);
-    onCount += Number(on === true) - Number(was);
-  };
   // Statements are compiled once, not per call.
   const upsertMode = db.prepare(
     `INSERT INTO thread_modes (thread_id, on_revyl, updated_at) VALUES (?, ?, ?)
@@ -119,7 +112,7 @@ export function createModeStore(db: Database.Database, now: () => number = Date.
 
     /** Whether any thread currently has Test on Revyl enabled. */
     hasAnyOn(): boolean {
-      return onCount > 0;
+      return [...modes.values()].some(Boolean);
     },
 
     /** Every thread with Test on Revyl on. */
@@ -134,13 +127,13 @@ export function createModeStore(db: Database.Database, now: () => number = Date.
 
     set(threadId: string, on: boolean): void {
       upsertMode.run(threadId, on ? 1 : 0, now());
-      remember(threadId, on);
+      modes.set(threadId, on);
     },
 
     forget(threadId: string): void {
       deleteMode.run(threadId);
       deleteOwned.run(threadId);
-      remember(threadId, null);
+      modes.delete(threadId);
     },
 
     own(threadId: string, ...ids: Array<string | null | undefined>): void {

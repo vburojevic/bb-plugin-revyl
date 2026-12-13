@@ -1031,7 +1031,6 @@ export default async function plugin(bb: BbPluginApi) {
     // An older bb without the event: an unarchived thread is listened to after its next switch or run.
   }
   bb.events.on("thread.deleted", ({ thread }) => {
-    archivedOn.delete(thread.id);
     tracker.cancel(thread.id);
     cwdCache.delete(thread.id);
     safely("forget stills", () => stills.forgetThread(thread.id));
