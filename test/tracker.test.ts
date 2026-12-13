@@ -466,3 +466,48 @@ describe("Tracker", () => {
     ]);
   });
 });
+
+describe("Tracker idle tick", () => {
+  it("reads no storage while nothing is in flight, and polls again once a run starts", async () => {
+    let reads = 0;
+    const kv = new MemoryKv();
+    const counting: Kv = {
+      get: async <T,>(key: string) => {
+        reads++;
+        return kv.get<T>(key);
+      },
+      set: (key, value) => kv.set(key, value),
+      delete: (key) => kv.delete(key),
+    };
+    const store = new Store(counting);
+    const calls: string[][] = [];
+    const cli = {
+      async json(args: readonly string[]) {
+        calls.push([...args]);
+        return { items: [] };
+      },
+    } as unknown as RevylCli;
+    const tracker = new Tracker(store, cli, {
+      listEvents: async () => [],
+      listLatestEvents: async () => [],
+      threadCwd: async () => null,
+      publish: () => {},
+      testNames: async () => new Map(),
+      targetName: async () => null,
+      deviceCwd: "/tmp/device",
+      now: () => T0,
+      log: () => {},
+    });
+    // Before the scope lists were read, a tick reads them.
+    await tracker.tick();
+    expect(reads).toBeGreaterThan(0);
+    reads = 0;
+    for (let index = 0; index < 10; index++) await tracker.tick();
+    expect(reads).toBe(0);
+
+    await tracker.recordStart("thr", "test", TASK, "test-a");
+    await tracker.tick();
+    expect(calls.some((args) => args[0] === "test")).toBe(true);
+  });
+});
+

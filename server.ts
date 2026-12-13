@@ -149,8 +149,40 @@ export default async function plugin(bb: BbPluginApi) {
   const catalog = new CatalogService(cli);
 
   const isTrackedThread = (threadId: string): boolean => !disposed && (modes.isOn(threadId) || store.hasActiveWork(threadId));
-  const publishRuns = (scope: string, taskIds?: readonly string[]) =>
+  const publishRuns = (scope: string, taskIds?: readonly string[]) => {
+    // Every change to a thread's runs or devices passes here: the moment to start listening.
+    safely("listen to threads", () => listenToThreads());
     safely("publish runs", () => bb.realtime.publish(REALTIME_RUNS, taskIds === undefined ? { scope } : { scope, taskIds: [...taskIds] }));
+  };
+
+  // --- Thread event listeners, added on demand ------------------------------
+  // bb builds a thread record and calls every listener for each event batch
+  // of every thread, Revyl or not. So these listeners are added only once a
+  // thread can use them: Test on Revyl on in a thread that is not archived,
+  // or a run or device in flight in a thread. bb cannot remove a listener,
+  // so once added they stay until the next load. Events from before that are
+  // read back by the tracker (its first-sight window and the cursor).
+  const archivedOn = new Set<string>();
+  /** Unarchived while the load-time lookup ran: that lookup's answer is stale. */
+  const unarchivedEarly = new Set<string>();
+  let archivedKnown = false;
+  let listening = false;
+  const publishThreadState = (threadId: string, busy: boolean) => {
+    if (!isTrackedThread(threadId)) return;
+    safely("publish thread state", () => bb.realtime.publish(REALTIME_THREAD_STATE, { threadId, busy }));
+  };
+  const listenToThreads = () => {
+    if (listening || disposed || !archivedKnown) return;
+    if (!store.hasActiveThreadWork() && !modes.onThreads().some((threadId) => !archivedOn.has(threadId))) return;
+    listening = true;
+    bb.events.on("experimental_thread.events", ({ thread, sequence }) => {
+      if (!isTrackedThread(thread.id)) return;
+      detach("ingest", tracker.ingest(thread.id, Number(sequence)));
+    });
+    bb.events.on("thread.active", ({ thread }) => publishThreadState(thread.id, true));
+    bb.events.on("thread.idle", ({ thread }) => publishThreadState(thread.id, false));
+    bb.events.on("thread.failed", ({ thread }) => publishThreadState(thread.id, false));
+  };
   const stillUrl = (threadId: string, sessionId: string, n: number) =>
     `/api/v1/plugins/${bb.pluginId}/http${STILL_ROUTE}?thread=${encodeURIComponent(threadId)}&session=${encodeURIComponent(sessionId)}&n=${n}`;
 
@@ -378,26 +410,50 @@ export default async function plugin(bb: BbPluginApi) {
   };
 
   let status: CliStatus | null = null;
-  const readStatus = async (refresh = false): Promise<CliStatus> => {
-    if (!refresh && status !== null && Date.now() - status.checkedAt < STATUS_TTL_MS) return status;
+  // Every composer's Test on Revyl button asks for this; a page opens several
+  // at once. Callers share one check in flight; a key change starts a new one.
+  let statusCheck: { key: number; value: Promise<CliStatus> } | null = null;
+  let statusGeneration = 0;
+  const checkStatus = async (generation: number): Promise<CliStatus> => {
     const binary = cli.binary();
     const base = { binary, version: null, orgName: null, email: null, message: null, checkedAt: Date.now(), machineSignedIn: machineSignedIn() };
+    let next: CliStatus;
     if (binary === null) {
-      status = { ...base, state: "missing", message: "Install the Revyl CLI on the bb server's machine: brew install RevylAI/tap/revyl" };
-      return status;
+      next = { ...base, state: "missing", message: "Install the Revyl CLI on the bb server's machine: brew install RevylAI/tap/revyl" };
+    } else if ((await currentKey()) === null) {
+      next = { ...base, state: "no-key", message: "Add your Revyl API key on bb's Revyl page." };
+    } else {
+      // Independent reads: run both at once.
+      const [version, auth] = await Promise.allSettled([
+        cli.json(["version"], { timeoutMs: 10_000 }),
+        cli.json(["auth", "status"], { timeoutMs: 15_000 }),
+      ]);
+      const failed = [version, auth].find((result): result is PromiseRejectedResult => result.status === "rejected");
+      next =
+        failed !== undefined
+          ? { ...base, state: "error", message: failed.reason instanceof Error ? failed.reason.message : String(failed.reason) }
+          : {
+              ...base,
+              state: "ready",
+              version: str(obj((version as PromiseFulfilledResult<unknown>).value).version),
+              orgName: str(obj((auth as PromiseFulfilledResult<unknown>).value).org_name),
+              email: str(obj((auth as PromiseFulfilledResult<unknown>).value).email),
+            };
     }
-    if ((await currentKey()) === null) {
-      status = { ...base, state: "no-key", message: "Add your Revyl API key on bb's Revyl page." };
-      return status;
+    if (generation === statusGeneration) status = next;
+    return next;
+  };
+  const readStatus = (refresh = false): Promise<CliStatus> => {
+    if (!refresh && status !== null && Date.now() - status.checkedAt < STATUS_TTL_MS) return Promise.resolve(status);
+    if (statusCheck === null || statusCheck.key !== statusGeneration) {
+      const check = { key: statusGeneration, value: checkStatus(statusGeneration) };
+      statusCheck = check;
+      const settle = () => {
+        if (statusCheck === check) statusCheck = null;
+      };
+      check.value.then(settle, settle);
     }
-    try {
-      const version = obj(await cli.json(["version"], { timeoutMs: 10_000 }));
-      const auth = obj(await cli.json(["auth", "status"], { timeoutMs: 15_000 }));
-      status = { ...base, state: "ready", version: str(version.version), orgName: str(auth.org_name), email: str(auth.email) };
-    } catch (error) {
-      status = { ...base, state: "error", message: error instanceof Error ? error.message : String(error) };
-    }
-    return status;
+    return statusCheck.value;
   };
 
   /** Check a key with Revyl, then keep it in the plugin's secret settings. */
@@ -421,6 +477,7 @@ export default async function plugin(bb: BbPluginApi) {
   settings.onChange((next, prev) => {
     if (next.apiKey !== prev.apiKey) {
       status = null;
+      statusGeneration++;
       billingCache = null;
       targetsCache = null;
       catalog.reset();
@@ -507,6 +564,11 @@ export default async function plugin(bb: BbPluginApi) {
     thread_mode: ({ threadId }) => ({ on: modes.isOn(threadId) }),
     set_thread_mode: ({ threadId, on }) => {
       modes.set(threadId, on);
+      if (on) {
+        // Switched from the thread's own composer: the thread is in use.
+        archivedOn.delete(threadId);
+        listenToThreads();
+      }
       bb.log.info(`test on revyl ${on ? "on" : "off"} for a thread`);
       return { on };
     },
@@ -522,11 +584,14 @@ export default async function plugin(bb: BbPluginApi) {
     },
     status: ({ refresh }) => readStatus(refresh === true),
 
-    thread_runs: async ({ threadId }) => ({
-      runs: await store.runs(threadId),
-      sessions: await store.sessions(threadId),
-      agentBusy: await agentBusy(threadId),
-    }),
+    thread_runs: async ({ threadId }) => {
+      const [runs, sessions] = await Promise.all([store.runs(threadId), store.sessions(threadId)]);
+      // Busy matters only to a live device's touch lock. Every composer asks
+      // here, so a thread without a live device skips the lookup; the
+      // thread-state signal and the refetch a new device publishes keep it current.
+      const live = sessions.some((session) => session.stoppedAt === null);
+      return { runs, sessions, agentBusy: live && (await agentBusy(threadId)) };
+    },
 
     page_runs: async () => ({ runs: await store.runs(PAGE_SCOPE) }),
 
@@ -892,17 +957,27 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   // --- Thread events ------------------------------------------------------
-  bb.events.on("experimental_thread.events", ({ thread, sequence }) => {
-    if (!isTrackedThread(thread.id)) return;
-    detach("ingest", tracker.ingest(thread.id, Number(sequence)));
-  });
-  const publishThreadState = (threadId: string, busy: boolean) => {
-    if (!isTrackedThread(threadId)) return;
-    safely("publish thread state", () => bb.realtime.publish(REALTIME_THREAD_STATE, { threadId, busy }));
+  /** Which threads with Test on Revyl on were archived while this plugin was not loaded. */
+  const learnArchived = async () => {
+    const pending = modes.onThreads();
+    while (pending.length > 0 && !disposed) {
+      await Promise.all(
+        pending.splice(0, 8).map(async (threadId) => {
+          try {
+            const archived = (await bb.sdk.threads.get({ threadId })).archivedAt != null;
+            if (archived && !unarchivedEarly.has(threadId)) archivedOn.add(threadId);
+          } catch (error) {
+            // A deleted thread has no events; any other failure counts as live.
+            if (isThreadNotFoundError(error)) archivedOn.add(threadId);
+          }
+        }),
+      );
+    }
+    archivedKnown = true;
+    unarchivedEarly.clear();
+    safely("listen to threads", listenToThreads);
   };
-  bb.events.on("thread.active", ({ thread }) => publishThreadState(thread.id, true));
-  bb.events.on("thread.idle", ({ thread }) => publishThreadState(thread.id, false));
-  bb.events.on("thread.failed", ({ thread }) => publishThreadState(thread.id, false));
+  detach("learn archived threads", learnArchived());
   // Archiving or deleting a thread stops what it left running on Revyl: only
   // runs, builds and devices it started, and only those marked once Revyl
   // accepted the stop.
@@ -937,14 +1012,24 @@ export default async function plugin(bb: BbPluginApi) {
     safely("log", () => bb.log.info(`stopped ${stopped} device(s) and cancelled ${done.size - stopped} run(s) of an archived thread`));
     if (cancelledRuns.length > 0) publishRuns(threadId, cancelledRuns);
   };
-  bb.events.on("thread.archived", ({ thread }) =>
+  bb.events.on("thread.archived", ({ thread }) => {
+    if (modes.isOn(thread.id)) archivedOn.add(thread.id);
     detach(
       "clean up thread",
       cleanUpThread(thread.id).finally(() => {
         if (!disposed) safely("drop unpinned stills", () => stills.dropUnpinned(thread.id));
       }),
-    ),
-  );
+    );
+  });
+  try {
+    bb.events.on("thread.unarchived", ({ thread }) => {
+      if (!archivedKnown) unarchivedEarly.add(thread.id);
+      archivedOn.delete(thread.id);
+      listenToThreads();
+    });
+  } catch {
+    // An older bb without the event: an unarchived thread is listened to after its next switch or run.
+  }
   bb.events.on("thread.deleted", ({ thread }) => {
     tracker.cancel(thread.id);
     cwdCache.delete(thread.id);
@@ -1022,7 +1107,7 @@ export default async function plugin(bb: BbPluginApi) {
   const proxyDeps = {
     apiKey: currentKey,
     verifyToken: (token: string) => verifyThreadToken(secret, token),
-    isOn: async (threadId: string) => modes.isOn(threadId),
+    isOn: async (threadId: string) => modes.isOnStored(threadId),
     owns: async (threadId: string, id: string) => modes.owns(threadId, id),
     liveDevices: async (threadId: string) => (await store.sessions(threadId)).filter((session) => session.stoppedAt === null).length,
     activeBuilds: async (threadId: string) =>
@@ -1087,7 +1172,7 @@ export default async function plugin(bb: BbPluginApi) {
     for (const providerId of PROVIDER_IDS) {
       try {
         contributeEnv.call(bb.providers, providerId, (context) =>
-          context.threadId !== null && modes.isOn(context.threadId)
+          context.threadId !== null && modes.isOnStored(context.threadId)
             ? [
                 {
                   name: "REVYL_BACKEND_URL",

@@ -537,6 +537,8 @@ export class Tracker {
   /** One pass over every active run in every scope. */
   async tick(signal?: AbortSignal): Promise<void> {
     if (signal?.aborted || this.disposed) return;
+    // Nothing in flight: no storage reads every few seconds for nothing.
+    if (this.store.isIdle()) return;
     await this.checkSessions(signal);
     const scopes = await this.store.activeScopes();
     for (const scope of scopes) {

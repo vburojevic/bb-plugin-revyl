@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
@@ -33,6 +33,9 @@ afterEach(async () => {
 async function loadPlugin(options: {
   eventsList?: (args: { threadId: string; signal?: AbortSignal }) => Promise<unknown[]>;
   threadsList?: () => Promise<unknown[]>;
+  archived?: readonly string[];
+  status?: string;
+  onGet?: (threadId: string) => void;
 } = {}) {
   const dataDir = makeTempDir();
   const host = createFakePluginHost({
@@ -42,7 +45,14 @@ async function loadPlugin(options: {
     sdk: {
       threads: {
         list: (async () => (options.threadsList ? options.threadsList() : [])) as never,
-        get: (async ({ threadId }: { threadId: string }) => makeThreadResponse({ id: threadId })) as never,
+        get: (async ({ threadId }: { threadId: string }) => {
+          options.onGet?.(threadId);
+          return makeThreadResponse({
+            id: threadId,
+            archivedAt: options.archived?.includes(threadId) ? 1 : null,
+            ...(options.status === undefined ? {} : { status: options.status }),
+          } as never);
+        }) as never,
         events: {
           list: (async (args: { threadId: string; signal?: AbortSignal }) => (options.eventsList ? options.eventsList(args) : [])) as never,
         },
@@ -272,3 +282,136 @@ describe("server gating, cancellation, and still serving", () => {
     expect((await harness.fetchHttp("GET", `${STILL_ROUTE}?thread=thr_shot&session=${SESSION_ID}&n=1`)).status).toBe(404);
   });
 });
+
+describe("thread event listeners", () => {
+  const listeners = (harness: { registrations: { threadEventHandlers: Record<string, number> } }) => ({
+    events: harness.registrations.threadEventHandlers["experimental_thread.events"],
+    active: harness.registrations.threadEventHandlers["thread.active"],
+    idle: harness.registrations.threadEventHandlers["thread.idle"],
+  });
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+  it("adds no thread event listeners until a thread turns Test on Revyl on, then adds them once", async () => {
+    const { harness } = await loadPlugin();
+    await settle();
+    expect(listeners(harness)).toEqual({ events: 0, active: 0, idle: 0 });
+
+    await harness.callRpc("set_thread_mode", { threadId: "thr_a", on: true });
+    expect(listeners(harness)).toEqual({ events: 1, active: 1, idle: 1 });
+    await harness.callRpc("set_thread_mode", { threadId: "thr_b", on: true });
+    await harness.callRpc("set_thread_mode", { threadId: "thr_a", on: false });
+    expect(listeners(harness)).toEqual({ events: 1, active: 1, idle: 1 });
+  });
+
+  it("does not listen for threads that are archived with Test on Revyl on, and listens again when one is unarchived", async () => {
+    const first = await loadPlugin({ archived: ["thr_old"] });
+    await first.harness.callRpc("set_thread_mode", { threadId: "thr_old", on: true });
+    const { harness } = await first.harness.reload(plugin);
+    hosts.push(harness);
+    await settle();
+    expect(listeners(harness).events).toBe(0);
+
+    await harness.emitThreadEvent("thread.unarchived", { thread: makeThreadResponse({ id: "thr_old" }) });
+    await settle();
+    expect(listeners(harness).events).toBe(1);
+  });
+
+  it("listens for a thread unarchived while the load-time lookup still runs", async () => {
+    const dataDir = makeTempDir();
+    let archived = true;
+    let slow = false;
+    let release: () => void = () => undefined;
+    const sdk = {
+      threads: {
+        list: (async () => []) as never,
+        get: (async ({ threadId }: { threadId: string }) => {
+          const answer = archived;
+          if (slow) await new Promise<void>((resolve) => (release = resolve));
+          return makeThreadResponse({ id: threadId, archivedAt: answer ? 1 : null } as never);
+        }) as never,
+        events: { list: (async () => []) as never },
+      },
+    };
+    const first = createFakePluginHost({ pluginId: "revyl", dataDir, settings: { apiKey: "revyl-secret-key-1234567890", cliPath: "/nonexistent/revyl" }, sdk });
+    hosts.push(first.harness);
+    await plugin(first.bb);
+    await first.harness.callRpc("set_thread_mode", { threadId: "thr_a", on: true });
+    slow = true;
+    const { harness } = await first.harness.reload(plugin);
+    hosts.push(harness);
+    await settle();
+    archived = false;
+    await harness.emitThreadEvent("thread.unarchived", { thread: makeThreadResponse({ id: "thr_a" }) });
+    release();
+    await settle();
+    expect(listeners(harness).events).toBe(1);
+  });
+
+  it("listens while a thread has a device live even with Test on Revyl off", async () => {
+    const first = await loadPlugin();
+    await first.bb.storage.kv.set("live-session-scopes", ["thr_dev"]);
+    const { harness } = await first.harness.reload(plugin);
+    hosts.push(harness);
+    await settle();
+    expect(listeners(harness).events).toBe(1);
+  });
+
+  it("does not listen for runs started from the Revyl page, which belong to no thread", async () => {
+    const first = await loadPlugin();
+    await first.bb.storage.kv.set("active-scopes", ["_page", "_pinned"]);
+    const { harness } = await first.harness.reload(plugin);
+    hosts.push(harness);
+    await settle();
+    expect(listeners(harness).events).toBe(0);
+  });
+});
+
+describe("thread_runs", () => {
+  it("asks bb whether the agent is busy only for a thread with a live device", async () => {
+    const asked: string[] = [];
+    const { bb, harness } = await loadPlugin({ status: "active", onGet: (threadId) => asked.push(threadId) });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    asked.length = 0;
+
+    expect(await harness.callRpc("thread_runs", { threadId: "thr_plain" })).toMatchObject({ runs: [], sessions: [], agentBusy: false });
+    expect(asked).toEqual([]);
+
+    await bb.storage.kv.set("sessions:thr_dev", [
+      { sessionId: SESSION_ID, threadId: "thr_dev", platform: "ios", appName: null, screenWidth: null, screenHeight: null, startedAt: 1, stoppedAt: null, origin: "agent", idleTimeoutSeconds: null },
+    ]);
+    expect(await harness.callRpc("thread_runs", { threadId: "thr_dev" })).toMatchObject({ agentBusy: true });
+    expect(asked).toEqual(["thr_dev"]);
+  });
+});
+
+describe("status", () => {
+  it("shares one check among callers that ask at once, and asks the CLI both questions together", async () => {
+    const dir = makeTempDir();
+    const log = join(dir, "spawns.log");
+    const fake = join(dir, "revyl");
+    writeFileSync(
+      fake,
+      `#!/bin/sh\necho "$1" >> "${log}"\nsleep 0.2\ncase "$1" in\n  version) echo '{"version":"1.2.3"}' ;;\n  auth) echo '{"org_name":"Acme","email":"a@example.com"}' ;;\nesac\n`,
+    );
+    chmodSync(fake, 0o755);
+    writeFileSync(log, "");
+    const host = createFakePluginHost({
+      pluginId: "revyl",
+      dataDir: dir,
+      settings: { apiKey: "revyl-secret-key-1234567890", cliPath: fake },
+    });
+    hosts.push(host.harness);
+    await plugin(host.bb);
+
+    const results = await Promise.all([1, 2, 3].map(() => host.harness.callRpc("status", {})));
+    for (const result of results) expect(result).toMatchObject({ state: "ready", version: "1.2.3", orgName: "Acme" });
+    expect(readFileSync(log, "utf8").trim().split("\n").sort()).toEqual(["auth", "version"]);
+
+    // Cached now; a refresh runs a new check.
+    await host.harness.callRpc("status", {});
+    expect(readFileSync(log, "utf8").trim().split("\n")).toHaveLength(2);
+    await host.harness.callRpc("status", { refresh: true });
+    expect(readFileSync(log, "utf8").trim().split("\n")).toHaveLength(4);
+  });
+});
+

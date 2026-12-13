@@ -10,6 +10,18 @@ function store(now = () => 1_000_000) {
 }
 
 describe("mode store", () => {
+  it("answers the access gates from the table when another instance switched the thread off", () => {
+    const db = new Database(":memory:");
+    for (const statement of MODE_MIGRATIONS) db.exec(statement);
+    const previous = createModeStore(db);
+    previous.set("t1", true);
+    // A reload: the new instance copies the table, then the old one switches the thread off.
+    const next = createModeStore(db);
+    previous.set("t1", false);
+    expect(next.isOnStored("t1")).toBe(false);
+    expect(previous.isOnStored("t1")).toBe(false);
+  });
+
   it("switches a thread and forgets it", () => {
     const modes = store();
     expect(modes.isOn("t1")).toBe(false);
