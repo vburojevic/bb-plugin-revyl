@@ -149,8 +149,38 @@ export default async function plugin(bb: BbPluginApi) {
   const catalog = new CatalogService(cli);
 
   const isTrackedThread = (threadId: string): boolean => !disposed && (modes.isOn(threadId) || store.hasActiveWork(threadId));
-  const publishRuns = (scope: string, taskIds?: readonly string[]) =>
+  const publishRuns = (scope: string, taskIds?: readonly string[]) => {
+    // Every change to a thread's runs or devices passes here: the moment to start listening.
+    safely("listen to threads", () => listenToThreads());
     safely("publish runs", () => bb.realtime.publish(REALTIME_RUNS, taskIds === undefined ? { scope } : { scope, taskIds: [...taskIds] }));
+  };
+
+  // --- Thread event listeners, added on demand ------------------------------
+  // bb builds a thread record and calls every listener for each event batch
+  // of every thread, Revyl or not. So these listeners are added only once a
+  // thread can use them: Test on Revyl on in a thread that is not archived,
+  // or a run or device in flight in a thread. bb cannot remove a listener,
+  // so once added they stay until the next load. Events from before that are
+  // read back by the tracker (its first-sight window and the cursor).
+  const archivedOn = new Set<string>();
+  let archivedKnown = false;
+  let listening = false;
+  const publishThreadState = (threadId: string, busy: boolean) => {
+    if (!isTrackedThread(threadId)) return;
+    safely("publish thread state", () => bb.realtime.publish(REALTIME_THREAD_STATE, { threadId, busy }));
+  };
+  const listenToThreads = () => {
+    if (listening || disposed || !archivedKnown) return;
+    if (!store.hasActiveThreadWork() && !modes.onThreads().some((threadId) => !archivedOn.has(threadId))) return;
+    listening = true;
+    bb.events.on("experimental_thread.events", ({ thread, sequence }) => {
+      if (!isTrackedThread(thread.id)) return;
+      detach("ingest", tracker.ingest(thread.id, Number(sequence)));
+    });
+    bb.events.on("thread.active", ({ thread }) => publishThreadState(thread.id, true));
+    bb.events.on("thread.idle", ({ thread }) => publishThreadState(thread.id, false));
+    bb.events.on("thread.failed", ({ thread }) => publishThreadState(thread.id, false));
+  };
   const stillUrl = (threadId: string, sessionId: string, n: number) =>
     `/api/v1/plugins/${bb.pluginId}/http${STILL_ROUTE}?thread=${encodeURIComponent(threadId)}&session=${encodeURIComponent(sessionId)}&n=${n}`;
 
@@ -507,6 +537,11 @@ export default async function plugin(bb: BbPluginApi) {
     thread_mode: ({ threadId }) => ({ on: modes.isOn(threadId) }),
     set_thread_mode: ({ threadId, on }) => {
       modes.set(threadId, on);
+      if (on) {
+        // Switched from the thread's own composer: the thread is in use.
+        archivedOn.delete(threadId);
+        listenToThreads();
+      }
       bb.log.info(`test on revyl ${on ? "on" : "off"} for a thread`);
       return { on };
     },
@@ -892,17 +927,25 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   // --- Thread events ------------------------------------------------------
-  bb.events.on("experimental_thread.events", ({ thread, sequence }) => {
-    if (!isTrackedThread(thread.id)) return;
-    detach("ingest", tracker.ingest(thread.id, Number(sequence)));
-  });
-  const publishThreadState = (threadId: string, busy: boolean) => {
-    if (!isTrackedThread(threadId)) return;
-    safely("publish thread state", () => bb.realtime.publish(REALTIME_THREAD_STATE, { threadId, busy }));
+  /** Which threads with Test on Revyl on were archived while this plugin was not loaded. */
+  const learnArchived = async () => {
+    const pending = modes.onThreads();
+    while (pending.length > 0 && !disposed) {
+      await Promise.all(
+        pending.splice(0, 8).map(async (threadId) => {
+          try {
+            if ((await bb.sdk.threads.get({ threadId })).archivedAt != null) archivedOn.add(threadId);
+          } catch (error) {
+            // A deleted thread has no events; any other failure counts as live.
+            if (isThreadNotFoundError(error)) archivedOn.add(threadId);
+          }
+        }),
+      );
+    }
+    archivedKnown = true;
+    safely("listen to threads", listenToThreads);
   };
-  bb.events.on("thread.active", ({ thread }) => publishThreadState(thread.id, true));
-  bb.events.on("thread.idle", ({ thread }) => publishThreadState(thread.id, false));
-  bb.events.on("thread.failed", ({ thread }) => publishThreadState(thread.id, false));
+  detach("learn archived threads", learnArchived());
   // Archiving or deleting a thread stops what it left running on Revyl: only
   // runs, builds and devices it started, and only those marked once Revyl
   // accepted the stop.
@@ -937,15 +980,25 @@ export default async function plugin(bb: BbPluginApi) {
     safely("log", () => bb.log.info(`stopped ${stopped} device(s) and cancelled ${done.size - stopped} run(s) of an archived thread`));
     if (cancelledRuns.length > 0) publishRuns(threadId, cancelledRuns);
   };
-  bb.events.on("thread.archived", ({ thread }) =>
+  bb.events.on("thread.archived", ({ thread }) => {
+    if (modes.isOn(thread.id)) archivedOn.add(thread.id);
     detach(
       "clean up thread",
       cleanUpThread(thread.id).finally(() => {
         if (!disposed) safely("drop unpinned stills", () => stills.dropUnpinned(thread.id));
       }),
-    ),
-  );
+    );
+  });
+  try {
+    bb.events.on("thread.unarchived", ({ thread }) => {
+      archivedOn.delete(thread.id);
+      listenToThreads();
+    });
+  } catch {
+    // An older bb without the event: an unarchived thread is listened to after its next switch or run.
+  }
   bb.events.on("thread.deleted", ({ thread }) => {
+    archivedOn.delete(thread.id);
     tracker.cancel(thread.id);
     cwdCache.delete(thread.id);
     safely("forget stills", () => stills.forgetThread(thread.id));
