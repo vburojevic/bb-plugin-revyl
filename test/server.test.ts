@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
@@ -350,6 +350,37 @@ describe("thread_runs", () => {
     ]);
     expect(await harness.callRpc("thread_runs", { threadId: "thr_dev" })).toMatchObject({ agentBusy: true });
     expect(asked).toEqual(["thr_dev"]);
+  });
+});
+
+describe("status", () => {
+  it("shares one check among callers that ask at once, and asks the CLI both questions together", async () => {
+    const dir = makeTempDir();
+    const log = join(dir, "spawns.log");
+    const fake = join(dir, "revyl");
+    writeFileSync(
+      fake,
+      `#!/bin/sh\necho "$1" >> "${log}"\nsleep 0.2\ncase "$1" in\n  version) echo '{"version":"1.2.3"}' ;;\n  auth) echo '{"org_name":"Acme","email":"a@example.com"}' ;;\nesac\n`,
+    );
+    chmodSync(fake, 0o755);
+    writeFileSync(log, "");
+    const host = createFakePluginHost({
+      pluginId: "revyl",
+      dataDir: dir,
+      settings: { apiKey: "revyl-secret-key-1234567890", cliPath: fake },
+    });
+    hosts.push(host.harness);
+    await plugin(host.bb);
+
+    const results = await Promise.all([1, 2, 3].map(() => host.harness.callRpc("status", {})));
+    for (const result of results) expect(result).toMatchObject({ state: "ready", version: "1.2.3", orgName: "Acme" });
+    expect(readFileSync(log, "utf8").trim().split("\n").sort()).toEqual(["auth", "version"]);
+
+    // Cached now; a refresh runs a new check.
+    await host.harness.callRpc("status", {});
+    expect(readFileSync(log, "utf8").trim().split("\n")).toHaveLength(2);
+    await host.harness.callRpc("status", { refresh: true });
+    expect(readFileSync(log, "utf8").trim().split("\n")).toHaveLength(4);
   });
 });
 

@@ -408,26 +408,50 @@ export default async function plugin(bb: BbPluginApi) {
   };
 
   let status: CliStatus | null = null;
-  const readStatus = async (refresh = false): Promise<CliStatus> => {
-    if (!refresh && status !== null && Date.now() - status.checkedAt < STATUS_TTL_MS) return status;
+  // Every composer's Test on Revyl button asks for this; a page opens several
+  // at once. Callers share one check in flight; a key change starts a new one.
+  let statusCheck: { key: number; value: Promise<CliStatus> } | null = null;
+  let statusGeneration = 0;
+  const checkStatus = async (generation: number): Promise<CliStatus> => {
     const binary = cli.binary();
     const base = { binary, version: null, orgName: null, email: null, message: null, checkedAt: Date.now(), machineSignedIn: machineSignedIn() };
+    let next: CliStatus;
     if (binary === null) {
-      status = { ...base, state: "missing", message: "Install the Revyl CLI on the bb server's machine: brew install RevylAI/tap/revyl" };
-      return status;
+      next = { ...base, state: "missing", message: "Install the Revyl CLI on the bb server's machine: brew install RevylAI/tap/revyl" };
+    } else if ((await currentKey()) === null) {
+      next = { ...base, state: "no-key", message: "Add your Revyl API key on bb's Revyl page." };
+    } else {
+      // Independent reads: run both at once.
+      const [version, auth] = await Promise.allSettled([
+        cli.json(["version"], { timeoutMs: 10_000 }),
+        cli.json(["auth", "status"], { timeoutMs: 15_000 }),
+      ]);
+      const failed = [version, auth].find((result): result is PromiseRejectedResult => result.status === "rejected");
+      next =
+        failed !== undefined
+          ? { ...base, state: "error", message: failed.reason instanceof Error ? failed.reason.message : String(failed.reason) }
+          : {
+              ...base,
+              state: "ready",
+              version: str(obj((version as PromiseFulfilledResult<unknown>).value).version),
+              orgName: str(obj((auth as PromiseFulfilledResult<unknown>).value).org_name),
+              email: str(obj((auth as PromiseFulfilledResult<unknown>).value).email),
+            };
     }
-    if ((await currentKey()) === null) {
-      status = { ...base, state: "no-key", message: "Add your Revyl API key on bb's Revyl page." };
-      return status;
+    if (generation === statusGeneration) status = next;
+    return next;
+  };
+  const readStatus = (refresh = false): Promise<CliStatus> => {
+    if (!refresh && status !== null && Date.now() - status.checkedAt < STATUS_TTL_MS) return Promise.resolve(status);
+    if (statusCheck === null || statusCheck.key !== statusGeneration) {
+      const check = { key: statusGeneration, value: checkStatus(statusGeneration) };
+      statusCheck = check;
+      const settle = () => {
+        if (statusCheck === check) statusCheck = null;
+      };
+      check.value.then(settle, settle);
     }
-    try {
-      const version = obj(await cli.json(["version"], { timeoutMs: 10_000 }));
-      const auth = obj(await cli.json(["auth", "status"], { timeoutMs: 15_000 }));
-      status = { ...base, state: "ready", version: str(version.version), orgName: str(auth.org_name), email: str(auth.email) };
-    } catch (error) {
-      status = { ...base, state: "error", message: error instanceof Error ? error.message : String(error) };
-    }
-    return status;
+    return statusCheck.value;
   };
 
   /** Check a key with Revyl, then keep it in the plugin's secret settings. */
@@ -451,6 +475,7 @@ export default async function plugin(bb: BbPluginApi) {
   settings.onChange((next, prev) => {
     if (next.apiKey !== prev.apiKey) {
       status = null;
+      statusGeneration++;
       billingCache = null;
       targetsCache = null;
       catalog.reset();
