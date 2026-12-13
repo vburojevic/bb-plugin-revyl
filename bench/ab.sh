@@ -8,7 +8,7 @@ i=0
 while [ $i -lt "$RUNS" ]; do
   for side in base change; do
     if [ $side = base ]; then ROOT=$BASE; else ROOT=$CHANGE; fi
-    (cd "$HERE" && BENCH_ROOT=$ROOT BENCH_OUT="$OUT/$side.jsonl" npx vitest run --config bench/vitest.config.ts >/dev/null 2>&1) || echo "run $i $side failed"
+    (cd "$HERE" && BENCH_ROOT=$ROOT BENCH_OUT="$OUT/$side.jsonl" npx vitest run --config bench/vitest.config.ts bench/handlers.bench.ts >/dev/null 2>&1) || echo "run $i $side failed"
   done
   i=$((i+1))
 done

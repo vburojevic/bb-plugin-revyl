@@ -316,6 +316,37 @@ describe("thread event listeners", () => {
     expect(listeners(harness).events).toBe(1);
   });
 
+  it("listens for a thread unarchived while the load-time lookup still runs", async () => {
+    const dataDir = makeTempDir();
+    let archived = true;
+    let slow = false;
+    let release: () => void = () => undefined;
+    const sdk = {
+      threads: {
+        list: (async () => []) as never,
+        get: (async ({ threadId }: { threadId: string }) => {
+          const answer = archived;
+          if (slow) await new Promise<void>((resolve) => (release = resolve));
+          return makeThreadResponse({ id: threadId, archivedAt: answer ? 1 : null } as never);
+        }) as never,
+        events: { list: (async () => []) as never },
+      },
+    };
+    const first = createFakePluginHost({ pluginId: "revyl", dataDir, settings: { apiKey: "revyl-secret-key-1234567890", cliPath: "/nonexistent/revyl" }, sdk });
+    hosts.push(first.harness);
+    await plugin(first.bb);
+    await first.harness.callRpc("set_thread_mode", { threadId: "thr_a", on: true });
+    slow = true;
+    const { harness } = await first.harness.reload(plugin);
+    hosts.push(harness);
+    await settle();
+    archived = false;
+    await harness.emitThreadEvent("thread.unarchived", { thread: makeThreadResponse({ id: "thr_a" }) });
+    release();
+    await settle();
+    expect(listeners(harness).events).toBe(1);
+  });
+
   it("listens while a thread has a device live even with Test on Revyl off", async () => {
     const first = await loadPlugin();
     await first.bb.storage.kv.set("live-session-scopes", ["thr_dev"]);

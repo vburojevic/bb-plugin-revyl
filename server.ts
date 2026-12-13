@@ -163,6 +163,8 @@ export default async function plugin(bb: BbPluginApi) {
   // so once added they stay until the next load. Events from before that are
   // read back by the tracker (its first-sight window and the cursor).
   const archivedOn = new Set<string>();
+  /** Unarchived while the load-time lookup ran: that lookup's answer is stale. */
+  const unarchivedEarly = new Set<string>();
   let archivedKnown = false;
   let listening = false;
   const publishThreadState = (threadId: string, busy: boolean) => {
@@ -962,7 +964,8 @@ export default async function plugin(bb: BbPluginApi) {
       await Promise.all(
         pending.splice(0, 8).map(async (threadId) => {
           try {
-            if ((await bb.sdk.threads.get({ threadId })).archivedAt != null) archivedOn.add(threadId);
+            const archived = (await bb.sdk.threads.get({ threadId })).archivedAt != null;
+            if (archived && !unarchivedEarly.has(threadId)) archivedOn.add(threadId);
           } catch (error) {
             // A deleted thread has no events; any other failure counts as live.
             if (isThreadNotFoundError(error)) archivedOn.add(threadId);
@@ -971,6 +974,7 @@ export default async function plugin(bb: BbPluginApi) {
       );
     }
     archivedKnown = true;
+    unarchivedEarly.clear();
     safely("listen to threads", listenToThreads);
   };
   detach("learn archived threads", learnArchived());
@@ -1019,6 +1023,7 @@ export default async function plugin(bb: BbPluginApi) {
   });
   try {
     bb.events.on("thread.unarchived", ({ thread }) => {
+      if (!archivedKnown) unarchivedEarly.add(thread.id);
       archivedOn.delete(thread.id);
       listenToThreads();
     });
@@ -1103,7 +1108,7 @@ export default async function plugin(bb: BbPluginApi) {
   const proxyDeps = {
     apiKey: currentKey,
     verifyToken: (token: string) => verifyThreadToken(secret, token),
-    isOn: async (threadId: string) => modes.isOn(threadId),
+    isOn: async (threadId: string) => modes.isOnStored(threadId),
     owns: async (threadId: string, id: string) => modes.owns(threadId, id),
     liveDevices: async (threadId: string) => (await store.sessions(threadId)).filter((session) => session.stoppedAt === null).length,
     activeBuilds: async (threadId: string) =>
@@ -1168,7 +1173,7 @@ export default async function plugin(bb: BbPluginApi) {
     for (const providerId of PROVIDER_IDS) {
       try {
         contributeEnv.call(bb.providers, providerId, (context) =>
-          context.threadId !== null && modes.isOn(context.threadId)
+          context.threadId !== null && modes.isOnStored(context.threadId)
             ? [
                 {
                   name: "REVYL_BACKEND_URL",

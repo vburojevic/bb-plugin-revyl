@@ -101,10 +101,20 @@ export function createModeStore(db: Database.Database, now: () => number = Date.
   const insertOwned = db.prepare(`INSERT OR IGNORE INTO owned_ids (thread_id, id) VALUES (?, ?)`);
   const selectOwned = db.prepare(`SELECT 1 FROM owned_ids WHERE thread_id = ? AND id = ?`);
   const selectAnyOwned = db.prepare(`SELECT 1 FROM owned_ids WHERE thread_id = ? LIMIT 1`);
+  const selectMode = db.prepare(`SELECT on_revyl FROM thread_modes WHERE thread_id = ?`);
 
   return {
     isOn(threadId: string): boolean {
       return modes.get(threadId) === true;
+    },
+
+    /**
+     * The stored answer, for the gates in front of the Revyl key (the proxy and
+     * the agent's token): during a reload the previous instance can still
+     * switch a thread off after this one copied the table.
+     */
+    isOnStored(threadId: string): boolean {
+      return (selectMode.get(threadId) as { on_revyl: number } | undefined)?.on_revyl === 1;
     },
 
     /** Whether any thread currently has Test on Revyl enabled. */
