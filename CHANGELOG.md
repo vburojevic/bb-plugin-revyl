@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.10
+
+- Keep Test on Revyl thread modes in memory and prepare SQLite queries once instead of per call (mode check 46 -> 0.19 us)
+- Register thread-event listeners only when an unarchived thread has Test on Revyl on or a run/device is in flight (plain-thread calls/turn 9 -> 2, busy-day replay 5,800 -> 400 calls)
+- Skip idle poller storage reads when nothing is in flight (2 -> 0 reads/tick) and skip bb thread lookup on composer thread_runs unless a device is live (3.21 -> 0.44 ms)
+- Coalesce concurrent Revyl status checks and run CLI probes in parallel (4 cold checks 1,359 -> 526 ms, 8 -> 2 processes)
+
 ## 0.2.8
 
 - Gate experimental_thread.events and thread-state publishes to Revyl-enabled threads only
