@@ -76,48 +76,74 @@ export function isNewThreadStart(facts: DispatchFacts): boolean {
 }
 
 export function createModeStore(db: Database.Database, now: () => number = Date.now) {
+  // bb asks for a thread's mode on every agent turn and every provider
+  // environment, and the event gate asks on every thread event: answer from
+  // memory. This instance is the only writer, so the copy stays exact; the
+  // table stays the durable record that the next load reads back.
+  const modes = new Map<string, boolean>();
+  for (const row of db.prepare(`SELECT thread_id, on_revyl FROM thread_modes`).all() as Array<{ thread_id: string; on_revyl: number }>) {
+    modes.set(row.thread_id, row.on_revyl === 1);
+  }
+  let onCount = [...modes.values()].filter(Boolean).length;
+  const remember = (threadId: string, on: boolean | null) => {
+    const was = modes.get(threadId) === true;
+    if (on === null) modes.delete(threadId);
+    else modes.set(threadId, on);
+    onCount += Number(on === true) - Number(was);
+  };
+  // Statements are compiled once, not per call.
+  const upsertMode = db.prepare(
+    `INSERT INTO thread_modes (thread_id, on_revyl, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(thread_id) DO UPDATE SET on_revyl = excluded.on_revyl, updated_at = excluded.updated_at`,
+  );
+  const deleteMode = db.prepare(`DELETE FROM thread_modes WHERE thread_id = ?`);
+  const deleteOwned = db.prepare(`DELETE FROM owned_ids WHERE thread_id = ?`);
+  const insertOwned = db.prepare(`INSERT OR IGNORE INTO owned_ids (thread_id, id) VALUES (?, ?)`);
+  const selectOwned = db.prepare(`SELECT 1 FROM owned_ids WHERE thread_id = ? AND id = ?`);
+  const selectAnyOwned = db.prepare(`SELECT 1 FROM owned_ids WHERE thread_id = ? LIMIT 1`);
+
   return {
     isOn(threadId: string): boolean {
-      const row = db.prepare(`SELECT on_revyl FROM thread_modes WHERE thread_id = ?`).get(threadId) as
-        | { on_revyl: number }
-        | undefined;
-      return row?.on_revyl === 1;
+      return modes.get(threadId) === true;
     },
 
     /** Whether any thread currently has Test on Revyl enabled. */
     hasAnyOn(): boolean {
-      return db.prepare(`SELECT 1 FROM thread_modes WHERE on_revyl = 1 LIMIT 1`).get() !== undefined;
+      return onCount > 0;
+    },
+
+    /** Every thread with Test on Revyl on. */
+    onThreads(): string[] {
+      return [...modes].filter(([, on]) => on).map(([threadId]) => threadId);
     },
 
     /** Whether the thread was ever switched either way. */
     known(threadId: string): boolean {
-      return db.prepare(`SELECT 1 FROM thread_modes WHERE thread_id = ?`).get(threadId) !== undefined;
+      return modes.has(threadId);
     },
 
     set(threadId: string, on: boolean): void {
-      db.prepare(
-        `INSERT INTO thread_modes (thread_id, on_revyl, updated_at) VALUES (?, ?, ?)
-         ON CONFLICT(thread_id) DO UPDATE SET on_revyl = excluded.on_revyl, updated_at = excluded.updated_at`,
-      ).run(threadId, on ? 1 : 0, now());
+      upsertMode.run(threadId, on ? 1 : 0, now());
+      remember(threadId, on);
     },
 
     forget(threadId: string): void {
-      db.prepare(`DELETE FROM thread_modes WHERE thread_id = ?`).run(threadId);
-      db.prepare(`DELETE FROM owned_ids WHERE thread_id = ?`).run(threadId);
+      deleteMode.run(threadId);
+      deleteOwned.run(threadId);
+      remember(threadId, null);
     },
 
     own(threadId: string, ...ids: Array<string | null | undefined>): void {
-      const insert = db.prepare(`INSERT OR IGNORE INTO owned_ids (thread_id, id) VALUES (?, ?)`);
-      for (const id of ids) if (id) insert.run(threadId, id.toLowerCase());
+      for (const id of ids) if (id) insertOwned.run(threadId, id.toLowerCase());
     },
 
     owns(threadId: string, id: string): boolean {
-      return db.prepare(`SELECT 1 FROM owned_ids WHERE thread_id = ? AND id = ?`).get(threadId, id.toLowerCase()) !== undefined;
+      return selectOwned.get(threadId, id.toLowerCase()) !== undefined;
     },
 
     /** Whether this thread owns at least one run, build or device id. */
     hasOwned(threadId: string): boolean {
-      return db.prepare(`SELECT 1 FROM owned_ids WHERE thread_id = ? LIMIT 1`).get(threadId) !== undefined;
+      return selectAnyOwned.get(threadId) !== undefined;
     },
 
     setPending(projectId: string, on: boolean): void {
